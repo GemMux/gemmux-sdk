@@ -23,17 +23,44 @@ func TestBuildVertexURL(t *testing.T) {
 	if gotReg != wantReg {
 		t.Fatalf("got %q, want %q", gotReg, wantReg)
 	}
+
+	gotDecUS, err := BuildVertexURL("my-proj", "global", "/v1beta/decisions", "")
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	wantDecUS := "https://aiplatform.us.rep.googleapis.com/v1beta1/projects/my-proj/locations/us/decisions"
+	if gotDecUS != wantDecUS {
+		t.Fatalf("got %q, want %q", gotDecUS, wantDecUS)
+	}
+
+	gotDecEU, err := BuildVertexURL("my-proj", "eu", "/v1beta/decisions", "")
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	wantDecEU := "https://aiplatform.eu.rep.googleapis.com/v1beta1/projects/my-proj/locations/eu/decisions"
+	if gotDecEU != wantDecEU {
+		t.Fatalf("got %q, want %q", gotDecEU, wantDecEU)
+	}
 }
 
 func TestRegionForModel(t *testing.T) {
 	if got := RegionForModel("gemini-transcribe-1", "global"); got != "us" {
 		t.Fatalf("expected us for gemini-transcribe-1, got %q", got)
 	}
+	if got := RegionForModel("gemini-decision-2", "global"); got != "us" {
+		t.Fatalf("expected us for gemini-decision-2, got %q", got)
+	}
+	if got := RegionForModel("gemini-decision-2", "eu"); got != "eu" {
+		t.Fatalf("expected eu preserved for gemini-decision-2, got %q", got)
+	}
 	if got := RegionForModel("gemini-transcribe-1", "eu"); got != "eu" {
 		t.Fatalf("expected eu preserved, got %q", got)
 	}
 	if got := RegionForModel("gemini-4-neon", "global"); got != "global" {
 		t.Fatalf("expected global for gemini-4-neon, got %q", got)
+	}
+	if !IsDecisionV1Model("gemini-decision-1") || IsDecisionV1Model("gemini-decision-2") {
+		t.Fatalf("IsDecisionV1Model mismatch")
 	}
 }
 

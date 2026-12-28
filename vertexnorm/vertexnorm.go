@@ -13,8 +13,8 @@ import (
 )
 
 // RegionForModel returns the effective Vertex AI location for a model.
-// Models like gemini-transcribe-1 require regional endpoints ("us" or "eu")
-// rather than "global".
+// Models like gemini-transcribe-1 and gemini-decision-2 require regional or
+// multi-regional endpoints ("us" or "eu") rather than "global".
 func RegionForModel(model, defaultLocation string) string {
 	loc := strings.TrimSpace(defaultLocation)
 	if loc == "" {
@@ -22,14 +22,23 @@ func RegionForModel(model, defaultLocation string) string {
 	}
 	lower := strings.ToLower(strings.TrimSpace(model))
 	lower = strings.TrimPrefix(lower, "models/")
-	if strings.Contains(lower, "transcribe") && strings.EqualFold(loc, "global") {
+	if (strings.Contains(lower, "transcribe") || strings.Contains(lower, "decision")) && strings.EqualFold(loc, "global") {
 		return "us"
 	}
 	return loc
 }
 
+// IsDecisionV1Model reports whether model is gemini-decision-1, which is
+// available exclusively on Google AI Studio (Vertex AI only supports decision-2).
+func IsDecisionV1Model(model string) bool {
+	lower := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(model), "models/"))
+	return strings.HasPrefix(lower, "gemini-decision-1")
+}
+
 // BuildVertexURL rewrites an AI Studio style REST path into the official
 // Google Cloud Vertex AI endpoint URL (always official googleapis.com host).
+// For /v1beta/decisions on multi-region "us"/"eu" (or "global" normalized to "us"),
+// it routes to the official regional endpoint host https://aiplatform.{us|eu}.rep.googleapis.com.
 func BuildVertexURL(projectID, location, aiStudioPath, rawQuery string) (string, error) {
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
@@ -38,11 +47,6 @@ func BuildVertexURL(projectID, location, aiStudioPath, rawQuery string) (string,
 	loc := strings.TrimSpace(location)
 	if loc == "" {
 		loc = "global"
-	}
-
-	host := "https://aiplatform.googleapis.com"
-	if !strings.EqualFold(loc, "global") {
-		host = fmt.Sprintf("https://%s-aiplatform.googleapis.com", loc)
 	}
 
 	path := aiStudioPath
@@ -57,6 +61,23 @@ func BuildVertexURL(projectID, location, aiStudioPath, rawQuery string) (string,
 		rest = strings.TrimPrefix(path, "/v1beta")
 	case strings.HasPrefix(path, "/v1/"):
 		rest = strings.TrimPrefix(path, "/v1")
+	}
+
+	var host string
+	if strings.HasPrefix(rest, "/decisions") {
+		if strings.EqualFold(loc, "global") {
+			loc = "us"
+		}
+		if strings.EqualFold(loc, "us") || strings.EqualFold(loc, "eu") {
+			host = fmt.Sprintf("https://aiplatform.%s.rep.googleapis.com", strings.ToLower(loc))
+		} else {
+			host = fmt.Sprintf("https://%s-aiplatform.googleapis.com", loc)
+		}
+	} else {
+		host = "https://aiplatform.googleapis.com"
+		if !strings.EqualFold(loc, "global") {
+			host = fmt.Sprintf("https://%s-aiplatform.googleapis.com", loc)
+		}
 	}
 
 	prefix := fmt.Sprintf("/v1beta1/projects/%s/locations/%s", url.PathEscape(projectID), url.PathEscape(loc))
