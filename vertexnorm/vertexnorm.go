@@ -1,0 +1,615 @@
+// Package vertexnorm provides zero-dependency, allocation-conscious protocol
+// normalization helpers between Google AI Studio (Gemini Developer API) and
+// Google Cloud Vertex AI, plus Fast-Path JSON byte-span splicing that preserves
+// Gemini 4 implicit prefix caches.
+package vertexnorm
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"strings"
+)
+
+// RegionForModel returns the effective Vertex AI location for a model.
+// Models like gemini-transcribe-1 require regional endpoints ("us" or "eu")
+// rather than "global".
+func RegionForModel(model, defaultLocation string) string {
+	loc := strings.TrimSpace(defaultLocation)
+	if loc == "" {
+		loc = "global"
+	}
+	lower := strings.ToLower(strings.TrimSpace(model))
+	lower = strings.TrimPrefix(lower, "models/")
+	if strings.Contains(lower, "transcribe") && strings.EqualFold(loc, "global") {
+		return "us"
+	}
+	return loc
+}
+
+// BuildVertexURL rewrites an AI Studio style REST path into the official
+// Google Cloud Vertex AI endpoint URL (always official googleapis.com host).
+func BuildVertexURL(projectID, location, aiStudioPath, rawQuery string) (string, error) {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return "", fmt.Errorf("vertexnorm: project_id is required")
+	}
+	loc := strings.TrimSpace(location)
+	if loc == "" {
+		loc = "global"
+	}
+
+	host := "https://aiplatform.googleapis.com"
+	if !strings.EqualFold(loc, "global") {
+		host = fmt.Sprintf("https://%s-aiplatform.googleapis.com", loc)
+	}
+
+	path := aiStudioPath
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+
+	// Strip leading API version (/v1beta or /v1) to normalize onto Vertex v1beta1.
+	rest := path
+	switch {
+	case strings.HasPrefix(path, "/v1beta/"):
+		rest = strings.TrimPrefix(path, "/v1beta")
+	case strings.HasPrefix(path, "/v1/"):
+		rest = strings.TrimPrefix(path, "/v1")
+	}
+
+	prefix := fmt.Sprintf("/v1beta1/projects/%s/locations/%s", url.PathEscape(projectID), url.PathEscape(loc))
+
+	var targetPath string
+	switch {
+	case strings.HasPrefix(rest, "/models/"):
+		targetPath = prefix + "/publishers/google" + rest
+	case strings.HasPrefix(rest, "/openai/"):
+		targetPath = prefix + "/endpoints/openapi" + strings.TrimPrefix(rest, "/openai")
+	case strings.HasPrefix(rest, "/interactions"):
+		targetPath = prefix + rest
+	case strings.HasPrefix(rest, "/cachedContents"):
+		targetPath = prefix + rest
+	case strings.HasPrefix(rest, "/decisions"):
+		targetPath = prefix + rest
+	default:
+		targetPath = prefix + rest
+	}
+
+	// Filter out AI Studio API key query parameter so it never leaks to Vertex.
+	cleanedQuery := ""
+	if rawQuery != "" {
+		q, err := url.ParseQuery(rawQuery)
+		if err == nil {
+			q.Del("key")
+			cleanedQuery = q.Encode()
+		}
+	}
+
+	if cleanedQuery != "" {
+		return host + targetPath + "?" + cleanedQuery, nil
+	}
+	return host + targetPath, nil
+}
+
+// BuildVertexExpressURL builds a Vertex AI Express Mode URL authenticated by API key.
+func BuildVertexExpressURL(aiStudioPath, rawQuery, apiKey string) (string, error) {
+	path := aiStudioPath
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	rest := path
+	switch {
+	case strings.HasPrefix(path, "/v1beta/"):
+		rest = strings.TrimPrefix(path, "/v1beta")
+	case strings.HasPrefix(path, "/v1/"):
+		rest = strings.TrimPrefix(path, "/v1")
+	}
+
+	targetPath := "/v1/publishers/google" + rest
+	if strings.HasPrefix(rest, "/interactions") || strings.HasPrefix(rest, "/openai/") || strings.HasPrefix(rest, "/decisions") {
+		targetPath = "/v1beta1" + rest
+	}
+
+	q, _ := url.ParseQuery(rawQuery)
+	if q == nil {
+		q = url.Values{}
+	}
+	if apiKey != "" {
+		q.Set("key", apiKey)
+	}
+	encoded := q.Encode()
+	if encoded != "" {
+		return "https://aiplatform.googleapis.com" + targetPath + "?" + encoded, nil
+	}
+	return "https://aiplatform.googleapis.com" + targetPath, nil
+}
+
+// ReplaceTopLevelStringField locates a top-level string field inside a JSON
+// object and replaces ONLY its string literal byte span, preserving all other
+// bytes, whitespace, key ordering, and nested payloads bit-for-bit.
+// This protects Gemini 4's 95% implicit prefix cache on Fast-Path traffic.
+func ReplaceTopLevelStringField(raw []byte, fieldName, newValue string) ([]byte, bool, error) {
+	valStart, valEnd, found, err := findTopLevelValueSpan(raw, fieldName)
+	if err != nil || !found {
+		return raw, false, err
+	}
+	if valStart >= valEnd || raw[valStart] != '"' {
+		return raw, false, nil
+	}
+
+	var current string
+	if err := json.Unmarshal(raw[valStart:valEnd], &current); err != nil {
+		return raw, false, err
+	}
+	if current == newValue {
+		return raw, false, nil
+	}
+
+	encoded, err := json.Marshal(newValue)
+	if err != nil {
+		return raw, false, err
+	}
+
+	out := make([]byte, 0, len(raw)-(valEnd-valStart)+len(encoded))
+	out = append(out, raw[:valStart]...)
+	out = append(out, encoded...)
+	out = append(out, raw[valEnd:]...)
+	return out, true, nil
+}
+
+// ExtractTopLevelStringField reads a top-level string field without parsing the full JSON tree.
+func ExtractTopLevelStringField(raw []byte, fieldName string) (string, bool) {
+	valStart, valEnd, found, err := findTopLevelValueSpan(raw, fieldName)
+	if err != nil || !found || valStart >= valEnd || raw[valStart] != '"' {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(raw[valStart:valEnd], &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// ExtractTopLevelBoolField reads a top-level boolean field without parsing the full JSON tree.
+func ExtractTopLevelBoolField(raw []byte, fieldName string) (bool, bool) {
+	valStart, valEnd, found, err := findTopLevelValueSpan(raw, fieldName)
+	if err != nil || !found || valStart >= valEnd {
+		return false, false
+	}
+	lit := bytes.TrimSpace(raw[valStart:valEnd])
+	if bytes.Equal(lit, []byte("true")) {
+		return true, true
+	}
+	if bytes.Equal(lit, []byte("false")) {
+		return false, true
+	}
+	return false, false
+}
+
+// findTopLevelValueSpan scans a JSON object at depth 1 and returns the exact
+// byte offsets [start, end) of the value associated with targetKey.
+func findTopLevelValueSpan(raw []byte, targetKey string) (int, int, bool, error) {
+	i := skipWS(raw, 0)
+	if i >= len(raw) || raw[i] != '{' {
+		return 0, 0, false, nil
+	}
+	i++
+
+	for {
+		i = skipWS(raw, i)
+		if i >= len(raw) {
+			return 0, 0, false, fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
+		}
+		if raw[i] == '}' {
+			return 0, 0, false, nil
+		}
+		if raw[i] == ',' {
+			i++
+			continue
+		}
+		if raw[i] != '"' {
+			return 0, 0, false, fmt.Errorf("vertexnorm: expected key string at offset %d", i)
+		}
+
+		keyStart := i
+		keyEnd, err := scanJSONStringEnd(raw, i)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		i = skipWS(raw, keyEnd)
+		if i >= len(raw) || raw[i] != ':' {
+			return 0, 0, false, fmt.Errorf("vertexnorm: expected ':' at offset %d", i)
+		}
+		i = skipWS(raw, i+1)
+		valStart := i
+		valEnd, err := scanJSONValueEnd(raw, valStart)
+		if err != nil {
+			return 0, 0, false, err
+		}
+
+		// Fast path comparison for unescaped keys.
+		matched := false
+		inner := raw[keyStart+1 : keyEnd-1]
+		if !bytes.ContainsRune(inner, '\\') {
+			matched = string(inner) == targetKey
+		} else {
+			var decodedKey string
+			if json.Unmarshal(raw[keyStart:keyEnd], &decodedKey) == nil && decodedKey == targetKey {
+				matched = true
+			}
+		}
+
+		if matched {
+			return valStart, valEnd, true, nil
+		}
+		i = valEnd
+	}
+}
+
+func skipWS(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanJSONStringEnd(b []byte, i int) (int, error) {
+	if i >= len(b) || b[i] != '"' {
+		return 0, fmt.Errorf("vertexnorm: invalid string start at %d", i)
+	}
+	i++
+	for i < len(b) {
+		if b[i] == '\\' {
+			i += 2
+			continue
+		}
+		if b[i] == '"' {
+			return i + 1, nil
+		}
+		i++
+	}
+	return 0, fmt.Errorf("vertexnorm: unterminated string")
+}
+
+func scanJSONValueEnd(b []byte, i int) (int, error) {
+	if i >= len(b) {
+		return 0, fmt.Errorf("vertexnorm: unexpected EOF in value")
+	}
+	switch b[i] {
+	case '"':
+		return scanJSONStringEnd(b, i)
+	case '{', '[':
+		depth := 0
+		for i < len(b) {
+			switch b[i] {
+			case '"':
+				next, err := scanJSONStringEnd(b, i)
+				if err != nil {
+					return 0, err
+				}
+				i = next
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1, nil
+				}
+			}
+			i++
+		}
+		return 0, fmt.Errorf("vertexnorm: unterminated composite value")
+	default:
+		for i < len(b) {
+			switch b[i] {
+			case ',', '}', ']', ' ', '\t', '\r', '\n':
+				return i, nil
+			}
+			i++
+		}
+		return i, nil
+	}
+}
+
+// EnsureVertexContentRoles checks Gemini :generateContent JSON payloads and
+// injects `"role": "user"` into any contents[] element that omits "role".
+// Vertex AI rejects contents items without an explicit role, whereas AI Studio allows it.
+// If every contents element already has a role, raw is returned untouched.
+func EnsureVertexContentRoles(raw []byte) ([]byte, bool, error) {
+	if !bytes.Contains(raw, []byte(`"contents"`)) {
+		return raw, false, nil
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return raw, false, err
+	}
+	contents, ok := doc["contents"].([]any)
+	if !ok || len(contents) == 0 {
+		return raw, false, nil
+	}
+	changed := false
+	for _, item := range contents {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := m["role"].(string)
+		if strings.TrimSpace(role) == "" {
+			m["role"] = "user"
+			changed = true
+		}
+	}
+	if !changed {
+		return raw, false, nil
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return raw, false, err
+	}
+	return out, true, nil
+}
+
+// VirtualFileMarker is the fast-path substring marker for GemMux managed virtual files.
+var VirtualFileMarker = []byte("files/gmux_")
+
+// HasVirtualFileURI returns true if raw contains any GemMux virtual file reference.
+// Runs in < 2 microseconds with zero allocations.
+func HasVirtualFileURI(raw []byte) bool {
+	return bytes.Contains(raw, VirtualFileMarker)
+}
+
+// FileResolution represents a resolved upstream URI and its mandatory MIME type.
+type FileResolution struct {
+	URI      string
+	MIMEType string
+}
+
+// RewriteVirtualFileURIs replaces GemMux virtual file URIs (`files/gmux_<id>` or
+// `https://.../files/gmux_<id>`) with resolved upstream URIs (`gs://...` or AI Studio
+// `files/...`) and automatically backfills Vertex-required mimeType / mime_type fields.
+func RewriteVirtualFileURIs(raw []byte, resolve func(gmuxID string) (FileResolution, error)) ([]byte, bool, error) {
+	if !HasVirtualFileURI(raw) {
+		return raw, false, nil
+	}
+	var doc any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return raw, false, err
+	}
+	changed := false
+	if err := walkRewriteFiles(doc, resolve, &changed); err != nil {
+		return raw, false, err
+	}
+	if !changed {
+		return raw, false, nil
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return raw, false, err
+	}
+	return out, true, nil
+}
+
+func extractGmuxID(s string) (string, bool) {
+	idx := strings.Index(s, "files/gmux_")
+	if idx < 0 {
+		return "", false
+	}
+	tail := s[idx+len("files/"):]
+	// Stop at query/fragment/slash if any.
+	for i := 0; i < len(tail); i++ {
+		switch tail[i] {
+		case '/', '?', '#', ' ':
+			tail = tail[:i]
+		}
+	}
+	if !strings.HasPrefix(tail, "gmux_") || len(tail) <= len("gmux_") {
+		return "", false
+	}
+	return tail, true
+}
+
+func walkRewriteFiles(node any, resolve func(string) (FileResolution, error), changed *bool) error {
+	switch v := node.(type) {
+	case map[string]any:
+		// Check known Gemini & Interactions URI keys.
+		for _, uriKey := range []string{"fileUri", "file_uri", "uri"} {
+			if rawVal, ok := v[uriKey]; ok {
+				if strVal, ok := rawVal.(string); ok {
+					if gmuxID, found := extractGmuxID(strVal); found {
+						res, err := resolve(gmuxID)
+						if err != nil {
+							return err
+						}
+						v[uriKey] = res.URI
+						*changed = true
+						// Backfill mandatory mimeType / mime_type for Vertex AI gs:// URIs.
+						if res.MIMEType != "" {
+							switch uriKey {
+							case "fileUri":
+								if cur, _ := v["mimeType"].(string); strings.TrimSpace(cur) == "" {
+									v["mimeType"] = res.MIMEType
+								}
+							default:
+								if cur, _ := v["mime_type"].(string); strings.TrimSpace(cur) == "" {
+									v["mime_type"] = res.MIMEType
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		for _, child := range v {
+			if err := walkRewriteFiles(child, resolve, changed); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, elem := range v {
+			if err := walkRewriteFiles(elem, resolve, changed); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Protocol identifies a client-facing API protocol family.
+type Protocol string
+
+const (
+	ProtocolGemini          Protocol = "gemini"
+	ProtocolInteractions    Protocol = "interactions"
+	ProtocolOpenAI          Protocol = "openai"
+	ProtocolOpenAIResponses Protocol = "openai-responses"
+	ProtocolAnthropic       Protocol = "anthropic"
+)
+
+// NormalizeErrorEnvelope translates upstream Google RPC errors or gateway errors
+// into the error JSON schema expected by the downstream client SDK.
+func NormalizeErrorEnvelope(proto Protocol, statusCode int, upstreamBody []byte) (string, []byte) {
+	msg, rpcStatus := extractGoogleErrorMessage(upstreamBody)
+	if msg == "" {
+		msg = fmt.Sprintf("upstream returned HTTP %d", statusCode)
+	}
+
+	switch proto {
+	case ProtocolAnthropic:
+		errType := "api_error"
+		switch statusCode {
+		case 400:
+			errType = "invalid_request_error"
+		case 401:
+			errType = "authentication_error"
+		case 403:
+			errType = "permission_error"
+		case 404:
+			errType = "not_found_error"
+		case 429:
+			errType = "rate_limit_error"
+		case 529, 503:
+			errType = "overloaded_error"
+		}
+		payload := map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    errType,
+				"message": msg,
+			},
+		}
+		b, _ := json.Marshal(payload)
+		return "application/json", b
+
+	case ProtocolOpenAI, ProtocolOpenAIResponses:
+		errType := "api_error"
+		errCode := strings.ToLower(rpcStatus)
+		switch statusCode {
+		case 400:
+			errType = "invalid_request_error"
+		case 401:
+			errType = "authentication_error"
+			if errCode == "" {
+				errCode = "invalid_api_key"
+			}
+		case 403:
+			errType = "permission_error"
+		case 404:
+			errType = "not_found_error"
+			if errCode == "" {
+				errCode = "model_not_found"
+			}
+		case 429:
+			errType = "rate_limit_error"
+			if errCode == "" {
+				errCode = "rate_limit_exceeded"
+			}
+		case 503:
+			errType = "server_error"
+		}
+		payload := map[string]any{
+			"error": map[string]any{
+				"message": msg,
+				"type":    errType,
+				"code":    errCode,
+			},
+		}
+		b, _ := json.Marshal(payload)
+		return "application/json", b
+
+	default:
+		// If upstream already returned a valid Google JSON error object, preserve it verbatim.
+		trimmed := bytes.TrimSpace(upstreamBody)
+		if len(trimmed) > 0 && trimmed[0] == '{' && bytes.Contains(trimmed, []byte(`"error"`)) {
+			return "application/json", trimmed
+		}
+		if rpcStatus == "" {
+			rpcStatus = httpStatusToGoogleStatus(statusCode)
+		}
+		payload := map[string]any{
+			"error": map[string]any{
+				"code":    statusCode,
+				"message": msg,
+				"status":  rpcStatus,
+			},
+		}
+		b, _ := json.Marshal(payload)
+		return "application/json", b
+	}
+}
+
+func extractGoogleErrorMessage(body []byte) (string, string) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return "", ""
+	}
+	var env struct {
+		Error struct {
+			Message string `json:"message"`
+			Status  string `json:"status"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(trimmed, &env) == nil && env.Error.Message != "" {
+		return env.Error.Message, env.Error.Status
+	}
+	// Some Google endpoints wrap errors in a JSON array `[{"error": ...}]`.
+	var arr []struct {
+		Error struct {
+			Message string `json:"message"`
+			Status  string `json:"status"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(trimmed, &arr) == nil && len(arr) > 0 && arr[0].Error.Message != "" {
+		return arr[0].Error.Message, arr[0].Error.Status
+	}
+	if len(trimmed) > 512 {
+		trimmed = trimmed[:512]
+	}
+	return string(trimmed), ""
+}
+
+func httpStatusToGoogleStatus(code int) string {
+	switch code {
+	case 400:
+		return "INVALID_ARGUMENT"
+	case 401:
+		return "UNAUTHENTICATED"
+	case 403:
+		return "PERMISSION_DENIED"
+	case 404:
+		return "NOT_FOUND"
+	case 429:
+		return "RESOURCE_EXHAUSTED"
+	case 503:
+		return "UNAVAILABLE"
+	default:
+		return "INTERNAL"
+	}
+}

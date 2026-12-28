@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Verify zero external dependencies
+        run: |
+          if grep -q "^require " go.mod; then
+            echo "gemmux-sdk must maintain zero external dependencies"
+            exit 1
+          fi
+      - name: Run race-enabled tests
+        run: go test -race -v ./...
