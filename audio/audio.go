@@ -117,50 +117,94 @@ func BuildTranscribeInteractionRequest(req TranscribeRequest) ([]byte, error) {
 		mime = "audio/mpeg"
 	}
 
-	var audioItem map[string]any
+	wordTimestamps := req.ResponseFormat == "srt" || req.ResponseFormat == "vtt" || req.ResponseFormat == "verbose_json"
+	bcp := MapLanguageToBCP47(req.LanguageISO)
+
 	if req.FileURI != "" {
-		audioItem = map[string]any{
+		audioItem := map[string]any{
 			"type":      "audio",
 			"uri":       req.FileURI,
 			"mime_type": mime,
 		}
-	} else if len(req.InlineBytes) > 0 {
-		audioItem = map[string]any{
-			"type":      "audio",
-			"data":      base64.StdEncoding.EncodeToString(req.InlineBytes),
-			"mime_type": mime,
+		input := []any{audioItem}
+		if req.TranslateToEN {
+			input = append(input, map[string]any{
+				"type": "text",
+				"text": "Translate the spoken audio verbatim into English.",
+			})
 		}
-	} else {
+
+		// Strictly lock mode="verbatim" and disable speaker diarization.
+		transcriptionCfg := map[string]any{
+			"mode":             "verbatim",
+			"diarization_mode": "none",
+			"word_timestamps":  wordTimestamps,
+		}
+		if bcp != "" {
+			transcriptionCfg["language_code"] = bcp
+		}
+
+		payload := map[string]any{
+			"model": model,
+			"store": false,
+			"input": input,
+			"generation_config": map[string]any{
+				"transcription_config": transcriptionCfg,
+			},
+		}
+		return json.Marshal(payload)
+	}
+
+	if len(req.InlineBytes) == 0 {
 		return nil, fmt.Errorf("audio: either FileURI or InlineBytes is required")
 	}
 
-	input := []any{audioItem}
+	modelJSON, err := json.Marshal(model)
+	if err != nil {
+		return nil, err
+	}
+	mimeJSON, err := json.Marshal(mime)
+	if err != nil {
+		return nil, err
+	}
+	var bcpJSON []byte
+	if bcp != "" {
+		bcpJSON, err = json.Marshal(bcp)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Pre-size a single buffer for the inline base64 payload so we avoid an
+	// intermediate base64 string, geometric encoder growth, and escape scanning
+	// over escape-safe standard base64 bytes (A-Za-z0-9+/=).
+	encodedLen := base64.StdEncoding.EncodedLen(len(req.InlineBytes))
+	buf := make([]byte, 0, encodedLen+512+len(modelJSON)+len(mimeJSON)+len(bcpJSON))
+	buf = append(buf, `{"model":`...)
+	buf = append(buf, modelJSON...)
+	buf = append(buf, `,"store":false,"input":[{"type":"audio","data":"`...)
+	start := len(buf)
+	buf = buf[:start+encodedLen]
+	base64.StdEncoding.Encode(buf[start:], req.InlineBytes)
+	buf = append(buf, `","mime_type":`...)
+	buf = append(buf, mimeJSON...)
+	buf = append(buf, '}')
 	if req.TranslateToEN {
-		input = append(input, map[string]any{
-			"type": "text",
-			"text": "Translate the spoken audio verbatim into English.",
-		})
+		buf = append(buf, `,{"type":"text","text":"Translate the spoken audio verbatim into English."}`...)
 	}
-
 	// Strictly lock mode="verbatim" and disable speaker diarization.
-	transcriptionCfg := map[string]any{
-		"mode":             "verbatim",
-		"diarization_mode": "none",
-		"word_timestamps":  req.ResponseFormat == "srt" || req.ResponseFormat == "vtt" || req.ResponseFormat == "verbose_json",
+	buf = append(buf, `],"generation_config":{"transcription_config":{"mode":"verbatim","diarization_mode":"none","word_timestamps":`...)
+	if wordTimestamps {
+		buf = append(buf, "true"...)
+	} else {
+		buf = append(buf, "false"...)
 	}
-	if bcp := MapLanguageToBCP47(req.LanguageISO); bcp != "" {
-		transcriptionCfg["language_code"] = bcp
+	if len(bcpJSON) > 0 {
+		buf = append(buf, `,"language_code":`...)
+		buf = append(buf, bcpJSON...)
 	}
-
-	payload := map[string]any{
-		"model": model,
-		"store": false,
-		"input": input,
-		"generation_config": map[string]any{
-			"transcription_config": transcriptionCfg,
-		},
-	}
-	return json.Marshal(payload)
+	buf = append(buf, "}}}"...)
+	return buf, nil
 }
 
 // ExtractTranscriptFromInteraction parses text and word_info timestamps from
