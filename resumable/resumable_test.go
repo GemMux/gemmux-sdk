@@ -1,6 +1,7 @@
 package resumable
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -50,6 +51,316 @@ func TestValidateMagicAndMIME(t *testing.T) {
 	htmlBytes := []byte("<!DOCTYPE html><html><script>alert(1)</script></html>")
 	if _, err := ValidateMagicAndMIME("text/plain", htmlBytes); !errors.Is(err, ErrMIMESpoofing) {
 		t.Fatalf("expected ErrMIMESpoofing for HTML smuggling, got %v", err)
+	}
+}
+
+func TestValidateMagicAndMIME_EmptyChunksRejected(t *testing.T) {
+	mimes := []string{
+		"",
+		"application/octet-stream",
+		"text/plain",
+		"text/markdown",
+		"text/csv",
+		"application/json",
+		"application/xml",
+		"application/pdf",
+		"image/png",
+		"image/jpeg",
+		"audio/mpeg",
+		"audio/pcm",
+		"audio/l16",
+		"video/mp4",
+		"application/x-msdownload",
+	}
+
+	for _, decl := range mimes {
+		for _, payload := range []struct {
+			name string
+			data []byte
+		}{
+			{name: "nil", data: nil},
+			{name: "empty", data: []byte{}},
+		} {
+			t.Run(decl+"/"+payload.name, func(t *testing.T) {
+				if _, err := ValidateMagicAndMIME(decl, payload.data); !errors.Is(err, ErrMIMESpoofing) {
+					t.Fatalf("ValidateMagicAndMIME(%q, %s) err = %v, want ErrMIMESpoofing", decl, payload.name, err)
+				}
+			})
+		}
+	}
+}
+
+func TestIsSafePlainText_UTF8Boundary(t *testing.T) {
+	t.Run("empty slice rejected", func(t *testing.T) {
+		if isSafePlainText(nil) || isSafePlainText([]byte{}) {
+			t.Fatal("expected empty slice to be rejected by isSafePlainText")
+		}
+	})
+
+	shortInvalid := []struct {
+		name string
+		data []byte
+	}{
+		{name: "1 invalid byte", data: []byte{0x80}},
+		{name: "2 invalid bytes", data: []byte{0x80, 0x81}},
+		{name: "3 invalid bytes", data: []byte{0x80, 0x81, 0x82}},
+		{name: "4 invalid bytes", data: []byte{0x80, 0x81, 0x82, 0x83}},
+		{name: "short incomplete 2-byte rune", data: []byte{0xC3}},
+		{name: "short incomplete 3-byte rune", data: []byte{'a', 'b', 0xE4, 0xB8}},
+		{name: "short incomplete 4-byte rune", data: []byte{'h', 'i', 0xF0, 0x9F, 0x98}},
+		{name: "4095 bytes with trailing incomplete rune", data: append(bytes.Repeat([]byte{'a'}, 4094), 0xC3)},
+	}
+	for _, tc := range shortInvalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if isSafePlainText(tc.data) {
+				t.Fatalf("isSafePlainText(%x) = true, want false", tc.data)
+			}
+			if _, err := ValidateMagicAndMIME("text/plain", tc.data); !errors.Is(err, ErrMIMESpoofing) {
+				t.Fatalf("ValidateMagicAndMIME(text/plain) err = %v, want ErrMIMESpoofing", err)
+			}
+			if _, err := ValidateMagicAndMIME("", tc.data); !errors.Is(err, ErrUnsupportedMIME) {
+				t.Fatalf("ValidateMagicAndMIME(\"\") err = %v, want ErrUnsupportedMIME", err)
+			}
+		})
+	}
+
+	splitValid := []struct {
+		name   string
+		suffix []byte
+	}{
+		{name: "2-byte rune split after 1 byte", suffix: []byte{0xC3}},
+		{name: "3-byte rune split after 1 byte", suffix: []byte{0xE4}},
+		{name: "3-byte rune split after 2 bytes", suffix: []byte{0xE4, 0xB8}},
+		{name: "4-byte rune split after 1 byte", suffix: []byte{0xF0}},
+		{name: "4-byte rune split after 2 bytes", suffix: []byte{0xF0, 0x9F}},
+		{name: "4-byte rune split after 3 bytes", suffix: []byte{0xF0, 0x9F, 0x98}},
+	}
+	for _, tc := range splitValid {
+		t.Run("4096-byte "+tc.name, func(t *testing.T) {
+			buf := append(bytes.Repeat([]byte{'a'}, 4096-len(tc.suffix)), tc.suffix...)
+			if len(buf) != 4096 {
+				t.Fatalf("test setup error: len=%d", len(buf))
+			}
+			if !isSafePlainText(buf) {
+				t.Fatalf("expected valid 4096-byte split UTF-8 (%s) to pass", tc.name)
+			}
+			if mime, err := ValidateMagicAndMIME("text/plain", buf); err != nil || mime != "text/plain" {
+				t.Fatalf("ValidateMagicAndMIME(text/plain) = (%q, %v), want (text/plain, nil)", mime, err)
+			}
+		})
+	}
+
+	t.Run("chunk longer than 4096 split on multi-byte rune passes", func(t *testing.T) {
+		// Place 4-byte emoji starting at byte 4094 so slicing to 4096 leaves 2 bytes of the rune.
+		buf := append(bytes.Repeat([]byte{'a'}, 4094), []byte("😀tail")...)
+		if mime, err := ValidateMagicAndMIME("text/markdown", buf); err != nil || mime != "text/markdown" {
+			t.Fatalf("ValidateMagicAndMIME(text/markdown) = (%q, %v), want (text/markdown, nil)", mime, err)
+		}
+	})
+
+	splitInvalid := []struct {
+		name string
+		buf  []byte
+	}{
+		{
+			name: "4096-byte trailing 0xFF",
+			buf:  append(bytes.Repeat([]byte{'a'}, 4095), 0xFF),
+		},
+		{
+			name: "4096-byte trailing lone continuation byte",
+			buf:  append(bytes.Repeat([]byte{'a'}, 4095), 0x80),
+		},
+		{
+			name: "4096-byte trailing overlong lead 0xC0",
+			buf:  append(bytes.Repeat([]byte{'a'}, 4095), 0xC0),
+		},
+		{
+			name: "4096-byte trailing 2-byte lead with 2 continuation bytes",
+			buf:  append(bytes.Repeat([]byte{'a'}, 4093), 0xC3, 0x80, 0x80),
+		},
+		{
+			name: "4096-byte trailing overlong 3-byte prefix",
+			buf:  append(bytes.Repeat([]byte{'a'}, 4094), 0xE0, 0x80),
+		},
+		{
+			name: "4096-byte trailing UTF-16 surrogate prefix",
+			buf:  append(bytes.Repeat([]byte{'a'}, 4094), 0xED, 0xA0),
+		},
+		{
+			name: "4096-byte trailing >U+10FFFF prefix",
+			buf:  append(bytes.Repeat([]byte{'a'}, 4094), 0xF4, 0x90),
+		},
+		{
+			name: "4096-byte invalid byte earlier in buffer",
+			buf:  append(append([]byte{'a', 0xFF}, bytes.Repeat([]byte{'a'}, 4093)...), 0xC3),
+		},
+	}
+	for _, tc := range splitInvalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.buf) != 4096 {
+				t.Fatalf("test setup error: len=%d", len(tc.buf))
+			}
+			if isSafePlainText(tc.buf) {
+				t.Fatalf("isSafePlainText(%s) = true, want false", tc.name)
+			}
+			if _, err := ValidateMagicAndMIME("text/plain", tc.buf); !errors.Is(err, ErrMIMESpoofing) {
+				t.Fatalf("ValidateMagicAndMIME(text/plain, %s) err = %v, want ErrMIMESpoofing", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestValidateMagicAndMIME_BlockedSignaturesAndXML(t *testing.T) {
+	bom := []byte{0xEF, 0xBB, 0xBF}
+
+	blocked := []struct {
+		name    string
+		decl    string
+		payload []byte
+	}{
+		{
+			name:    "UTF-8 BOM HTML doctype",
+			decl:    "text/plain",
+			payload: append(append([]byte(nil), bom...), []byte("<!DOCTYPE html><html><body>hi</body></html>")...),
+		},
+		{
+			name:    "UTF-8 BOM whitespace script",
+			decl:    "text/plain",
+			payload: append(append([]byte(nil), bom...), []byte("  \n\t<SCRIPT>alert(1)</SCRIPT>")...),
+		},
+		{
+			name:    "raw SVG",
+			decl:    "text/plain",
+			payload: []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`),
+		},
+		{
+			name:    "UTF-8 BOM SVG",
+			decl:    "application/xml",
+			payload: append(append([]byte(nil), bom...), []byte("  <SVG onload=alert(1)/>")...),
+		},
+		{
+			name:    "DOCTYPE svg",
+			decl:    "application/xml",
+			payload: []byte(`<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">`),
+		},
+		{
+			name:    "XML-wrapped SVG",
+			decl:    "application/xml",
+			payload: []byte(`<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg"></svg>`),
+		},
+		{
+			name:    "UTF-8 BOM XML-wrapped SVG",
+			decl:    "",
+			payload: append(append([]byte(nil), bom...), []byte("<?xml version=\"1.0\"?>\n<svg/>")...),
+		},
+		{
+			name:    "BZIP2 level 1 as pdf",
+			decl:    "application/pdf",
+			payload: []byte("BZh11AY&SYcompresseddata"),
+		},
+		{
+			name:    "BZIP2 level 9 as text",
+			decl:    "text/plain",
+			payload: []byte("BZh91AY&SYcompresseddata"),
+		},
+		{
+			name:    "BZIP2 level 5 as empty MIME",
+			decl:    "",
+			payload: []byte("BZh51AY&SYcompresseddata"),
+		},
+	}
+
+	for _, tc := range blocked {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ValidateMagicAndMIME(tc.decl, tc.payload); !errors.Is(err, ErrMIMESpoofing) {
+				t.Fatalf("ValidateMagicAndMIME(%q) err = %v, want ErrMIMESpoofing", tc.decl, err)
+			}
+		})
+	}
+
+	allowed := []struct {
+		name    string
+		decl    string
+		payload []byte
+		want    string
+	}{
+		{
+			name:    "legitimate application/xml without svg",
+			decl:    "application/xml",
+			payload: []byte(`<?xml version="1.0" encoding="UTF-8"?><root><item>hello</item></root>`),
+			want:    "application/xml",
+		},
+		{
+			name:    "plain text starting with BZh0 is not BZIP2",
+			decl:    "text/plain",
+			payload: []byte("BZh0 not a bzip2 archive"),
+			want:    "text/plain",
+		},
+		{
+			name:    "valid csv",
+			decl:    "text/csv",
+			payload: []byte("a,b,c\n1,2,3\n"),
+			want:    "text/csv",
+		},
+		{
+			name:    "valid raw PCM audio/pcm",
+			decl:    "audio/pcm",
+			payload: []byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05},
+			want:    "audio/pcm",
+		},
+		{
+			name:    "valid raw PCM audio/l16",
+			decl:    "audio/L16",
+			payload: []byte{0x00, 0x01, 0x02, 0x03},
+			want:    "audio/l16",
+		},
+	}
+
+	for _, tc := range allowed {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ValidateMagicAndMIME(tc.decl, tc.payload)
+			if err != nil || got != tc.want {
+				t.Fatalf("ValidateMagicAndMIME(%q) = (%q, %v), want (%q, nil)", tc.decl, got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsAllowedGeminiMIME_TextScriptBlocking(t *testing.T) {
+	blocked := []string{
+		"text/html",
+		"TEXT/HTML; charset=utf-8",
+		"text/svg+xml",
+		"text/svg+xml; charset=utf-8",
+		"text/javascript",
+		"text/ecmascript",
+		"text/xhtml+xml",
+		"image/svg+xml",
+	}
+	for _, m := range blocked {
+		if IsAllowedGeminiMIME(m) {
+			t.Fatalf("IsAllowedGeminiMIME(%q) = true, want false", m)
+		}
+		if _, err := ValidateMagicAndMIME(m, []byte("hello world")); !errors.Is(err, ErrUnsupportedMIME) {
+			t.Fatalf("ValidateMagicAndMIME(%q) err = %v, want ErrUnsupportedMIME", m, err)
+		}
+	}
+
+	allowed := []string{
+		"text/plain",
+		"text/markdown",
+		"text/csv",
+		"text/x-python",
+		"application/json",
+		"application/xml",
+		"application/pdf",
+		"audio/pcm",
+		"audio/l16",
+	}
+	for _, m := range allowed {
+		if !IsAllowedGeminiMIME(m) {
+			t.Fatalf("IsAllowedGeminiMIME(%q) = false, want true", m)
+		}
 	}
 }
 

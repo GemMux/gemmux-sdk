@@ -263,6 +263,10 @@ func WriteProgressResponse(w http.ResponseWriter, received int64, status string)
 //  2. Verify the detected format belongs to Gemini's officially supported MIME allowlist;
 //  3. Reject cross-category spoofing (e.g. declared image/png containing PDF or binary garbage).
 func ValidateMagicAndMIME(declaredMIME string, firstChunk []byte) (string, error) {
+	if len(firstChunk) == 0 {
+		return "", fmt.Errorf("%w: empty payload cannot be validated", ErrMIMESpoofing)
+	}
+
 	decl := normalizeMIME(declaredMIME)
 
 	if len(firstChunk) > 4096 {
@@ -313,10 +317,7 @@ func ValidateMagicAndMIME(declaredMIME string, firstChunk []byte) (string, error
 	}
 
 	// 6. Media/PDF declared without matching magic header -> reject spoofing!
-	if len(firstChunk) > 0 {
-		return "", fmt.Errorf("%w: declared %s failed magic-byte verification", ErrMIMESpoofing, decl)
-	}
-	return decl, nil
+	return "", fmt.Errorf("%w: declared %s failed magic-byte verification", ErrMIMESpoofing, decl)
 }
 
 // IsAllowedGeminiMIME reports whether a normalized MIME type is permitted by Gemini Files API.
@@ -349,8 +350,9 @@ func IsAllowedGeminiMIME(mime string) bool {
 		return false
 	}
 	if strings.HasPrefix(m, "text/") {
-		// Disallow active HTML/SVG script vectors unless explicitly plain/markdown/code/csv.
-		if m == "text/html" {
+		// Disallow active HTML/SVG/script vectors unless explicitly plain/markdown/code/csv.
+		switch m {
+		case "text/html", "text/svg+xml", "text/javascript", "text/ecmascript", "text/xhtml+xml":
 			return false
 		}
 		return true
@@ -386,15 +388,20 @@ func isBlockedBinarySignature(b []byte) bool {
 		if bytes.HasPrefix(b, []byte("Rar!")) ||
 			bytes.HasPrefix(b, []byte{0x37, 0x7a, 0xbc, 0xaf}) ||
 			(b[0] == 0x1f && b[1] == 0x8b) ||
+			(b[0] == 'B' && b[1] == 'Z' && b[2] == 'h' && b[3] >= '1' && b[3] <= '9') ||
 			bytes.HasPrefix(b, []byte{0xfd, '7', 'z', 'X', 'Z', 0x00}) {
 			return true
 		}
 	}
-	// HTML / script smuggling
-	trimmed := bytes.ToLower(bytes.TrimSpace(b))
+	// HTML / SVG / script smuggling (strip optional leading UTF-8 BOM before trimming whitespace)
+	trimmed := bytes.TrimPrefix(b, []byte{0xef, 0xbb, 0xbf})
+	trimmed = bytes.ToLower(bytes.TrimSpace(trimmed))
 	if bytes.HasPrefix(trimmed, []byte("<!doctype html")) ||
 		bytes.HasPrefix(trimmed, []byte("<html")) ||
-		bytes.HasPrefix(trimmed, []byte("<script")) {
+		bytes.HasPrefix(trimmed, []byte("<script")) ||
+		bytes.HasPrefix(trimmed, []byte("<svg")) ||
+		bytes.HasPrefix(trimmed, []byte("<!doctype svg")) ||
+		(bytes.HasPrefix(trimmed, []byte("<?xml")) && (bytes.Contains(trimmed, []byte("<svg")) || bytes.Contains(trimmed, []byte("<!doctype svg")))) {
 		return true
 	}
 	return false
@@ -487,17 +494,74 @@ func isTextCategory(mime string) bool {
 
 func isSafePlainText(b []byte) bool {
 	if len(b) == 0 {
-		return true
+		return false
 	}
 	if bytes.IndexByte(b, 0) >= 0 {
 		return false
 	}
-	// Strip potentially truncated final UTF-8 rune on 4KB boundary.
-	sample := b
-	for i := 0; i < 4 && len(sample) > 0 && !utf8.Valid(sample); i++ {
-		sample = sample[:len(sample)-1]
+	if utf8.Valid(b) {
+		return true
 	}
-	return utf8.Valid(sample)
+	// Strip a single potentially truncated final UTF-8 rune only on the 4KB read boundary.
+	if len(b) != 4096 {
+		return false
+	}
+	for trim := 1; trim <= 3; trim++ {
+		prefix := b[:len(b)-trim]
+		suffix := b[len(b)-trim:]
+		if len(prefix) > 0 && isValidIncompleteUTF8(suffix) && utf8.Valid(prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidIncompleteUTF8(suffix []byte) bool {
+	n := len(suffix)
+	if n < 1 || n > 3 {
+		return false
+	}
+	lead := suffix[0]
+	var expectedLen int
+	switch {
+	case lead >= 0xC2 && lead <= 0xDF:
+		expectedLen = 2
+	case lead >= 0xE0 && lead <= 0xEF:
+		expectedLen = 3
+	case lead >= 0xF0 && lead <= 0xF4:
+		expectedLen = 4
+	default:
+		return false
+	}
+	if n >= expectedLen {
+		return false
+	}
+	for _, c := range suffix[1:] {
+		if c < 0x80 || c > 0xBF {
+			return false
+		}
+	}
+	if n >= 2 {
+		switch lead {
+		case 0xE0:
+			if suffix[1] < 0xA0 {
+				return false
+			}
+		case 0xED:
+			if suffix[1] > 0x9F {
+				return false
+			}
+		case 0xF0:
+			if suffix[1] < 0x90 {
+				return false
+			}
+		case 0xF4:
+			if suffix[1] > 0x8F {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func normalizeMIME(m string) string {
