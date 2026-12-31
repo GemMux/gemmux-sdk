@@ -340,6 +340,391 @@ func TestReplaceTopLevelStringFieldPreservesByteOrder(t *testing.T) {
 	}
 }
 
+func TestExtractTopLevelStringField(t *testing.T) {
+	cases := []struct {
+		name   string
+		raw    string
+		field  string
+		want   string
+		wantOK bool
+	}{
+		{
+			name:   "single key",
+			raw:    `{"model":"gemini-4-neon"}`,
+			field:  "model",
+			want:   "gemini-4-neon",
+			wantOK: true,
+		},
+		{
+			name:   "duplicate keys last key wins",
+			raw:    `{"model":"allowed-model","input":"hi","model":"restricted-model"}`,
+			field:  "model",
+			want:   "restricted-model",
+			wantOK: true,
+		},
+		{
+			name:   "three duplicate keys last key wins",
+			raw:    `{"model":"first","model":"second","model":"third"}`,
+			field:  "model",
+			want:   "third",
+			wantOK: true,
+		},
+		{
+			name:   "unicode escaped duplicate key last wins",
+			raw:    `{"model":"allowed","m\u006fdel":"restricted"}`,
+			field:  "model",
+			want:   "restricted",
+			wantOK: true,
+		},
+		{
+			name:   "unicode escaped key first then plain key last wins",
+			raw:    `{"m\u006fdel":"first","model":"second"}`,
+			field:  "model",
+			want:   "second",
+			wantOK: true,
+		},
+		{
+			name:   "escaped string value decoded",
+			raw:    `{"model":"gemini-\"4\"-\u006eeon"}`,
+			field:  "model",
+			want:   `gemini-"4"-neon`,
+			wantOK: true,
+		},
+		{
+			name:   "mixed type string then number treated as non-string",
+			raw:    `{"model":"allowed","model":123}`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "mixed type string then null treated as non-string",
+			raw:    `{"model":"allowed","model":null}`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "mixed type number then string returns string",
+			raw:    `{"model":123,"model":"gemini-4-neon"}`,
+			field:  "model",
+			want:   "gemini-4-neon",
+			wantOK: true,
+		},
+		{
+			name:   "nested key ignored when top-level present before",
+			raw:    `{"model":"outer","nested":{"model":"inner"}}`,
+			field:  "model",
+			want:   "outer",
+			wantOK: true,
+		},
+		{
+			name:   "nested key ignored when top-level present after",
+			raw:    `{"nested":{"model":"inner"},"model":"outer"}`,
+			field:  "model",
+			want:   "outer",
+			wantOK: true,
+		},
+		{
+			name:   "nested key only not matched",
+			raw:    `{"nested":{"model":"inner"},"arr":[{"model":"elem"}]}`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "empty object",
+			raw:    `{}`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "non-object JSON array",
+			raw:    `["model","gemini-4-neon"]`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "truncated JSON after earlier matching key fails",
+			raw:    `{"model":"allowed","other":`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "missing closing brace after earlier matching key fails",
+			raw:    `{"model":"allowed"`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "trailing comma after matching key fails",
+			raw:    `{"model":"allowed",}`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "missing comma between keys fails",
+			raw:    `{"model":"allowed" "model":"evil"}`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ExtractTopLevelStringField([]byte(tc.raw), tc.field)
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("ExtractTopLevelStringField(%s, %q) = (%q, %v), want (%q, %v)", tc.raw, tc.field, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestExtractTopLevelBoolField(t *testing.T) {
+	cases := []struct {
+		name   string
+		raw    string
+		field  string
+		want   bool
+		wantOK bool
+	}{
+		{
+			name:   "single true",
+			raw:    `{"stream":true}`,
+			field:  "stream",
+			want:   true,
+			wantOK: true,
+		},
+		{
+			name:   "single false",
+			raw:    `{"stream":false}`,
+			field:  "stream",
+			want:   false,
+			wantOK: true,
+		},
+		{
+			name:   "duplicate false then true last wins",
+			raw:    `{"stream":false,"stream":true}`,
+			field:  "stream",
+			want:   true,
+			wantOK: true,
+		},
+		{
+			name:   "duplicate true then false last wins",
+			raw:    `{"stream":true,"stream":false}`,
+			field:  "stream",
+			want:   false,
+			wantOK: true,
+		},
+		{
+			name:   "unicode escaped duplicate bool key last wins",
+			raw:    `{"stream":false,"st\u0072eam":true}`,
+			field:  "stream",
+			want:   true,
+			wantOK: true,
+		},
+		{
+			name:   "mixed type bool then string treated as non-bool",
+			raw:    `{"stream":true,"stream":"true"}`,
+			field:  "stream",
+			want:   false,
+			wantOK: false,
+		},
+		{
+			name:   "mixed type bool then number treated as non-bool",
+			raw:    `{"stream":true,"stream":1}`,
+			field:  "stream",
+			want:   false,
+			wantOK: false,
+		},
+		{
+			name:   "mixed type string then bool returns bool",
+			raw:    `{"stream":"false","stream":true}`,
+			field:  "stream",
+			want:   true,
+			wantOK: true,
+		},
+		{
+			name:   "nested bool key ignored",
+			raw:    `{"stream":false,"nested":{"stream":true}}`,
+			field:  "stream",
+			want:   false,
+			wantOK: true,
+		},
+		{
+			name:   "nested bool key only not matched",
+			raw:    `{"nested":{"stream":true}}`,
+			field:  "stream",
+			want:   false,
+			wantOK: false,
+		},
+		{
+			name:   "truncated JSON after matching bool key fails",
+			raw:    `{"stream":true,"other":`,
+			field:  "stream",
+			want:   false,
+			wantOK: false,
+		},
+		{
+			name:   "malformed JSON after matching bool key fails",
+			raw:    `{"stream":true,}`,
+			field:  "stream",
+			want:   false,
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ExtractTopLevelBoolField([]byte(tc.raw), tc.field)
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("ExtractTopLevelBoolField(%s, %q) = (%v, %v), want (%v, %v)", tc.raw, tc.field, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestReplaceTopLevelStringFieldDuplicatesAndEdgeCases(t *testing.T) {
+	cases := []struct {
+		name        string
+		raw         string
+		field       string
+		newValue    string
+		wantOut     string
+		wantChanged bool
+		wantErr     bool
+	}{
+		{
+			name:        "rewrites all duplicate string spans preserving formatting and nested keys",
+			raw:         "{\n  \"model\": \"alias-1\",\n  \"nested\": { \"model\": \"keep-nested\" },\n  \"model\": \"alias-2\"\n}",
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     "{\n  \"model\": \"gemini-4-neon\",\n  \"nested\": { \"model\": \"keep-nested\" },\n  \"model\": \"gemini-4-neon\"\n}",
+			wantChanged: true,
+		},
+		{
+			name:        "rewrites unicode escaped duplicate key paired with plain key",
+			raw:         `{"model":"allowed","m\u006fdel":"restricted"}`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model":"gemini-4-neon","m\u006fdel":"gemini-4-neon"}`,
+			wantChanged: true,
+		},
+		{
+			name:        "no-op when all duplicate spans already equal newValue",
+			raw:         `{"model": "gemini-4-neon", "m\u006fdel": "gemini-4-neon"}`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model": "gemini-4-neon", "m\u006fdel": "gemini-4-neon"}`,
+			wantChanged: false,
+		},
+		{
+			name:        "rewrites earlier mismatch even when last span equals newValue",
+			raw:         `{"model":"other","model":"gemini-4-neon"}`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model":"gemini-4-neon","model":"gemini-4-neon"}`,
+			wantChanged: true,
+		},
+		{
+			name:        "mixed type non-string then string rewrites all spans",
+			raw:         `{"model":123,"model":"gemini-4-neon"}`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model":"gemini-4-neon","model":"gemini-4-neon"}`,
+			wantChanged: true,
+		},
+		{
+			name:        "mixed type string then number returns unchanged",
+			raw:         `{"model":"allowed","model":123}`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model":"allowed","model":123}`,
+			wantChanged: false,
+		},
+		{
+			name:        "missing field returns unchanged",
+			raw:         `{"nested":{"model":"inner"}}`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"nested":{"model":"inner"}}`,
+			wantChanged: false,
+		},
+		{
+			name:        "non-object JSON returns unchanged",
+			raw:         `["model","a"]`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `["model","a"]`,
+			wantChanged: false,
+		},
+		{
+			name:        "truncated JSON after matching key returns error",
+			raw:         `{"model":"allowed","other":`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model":"allowed","other":`,
+			wantChanged: false,
+			wantErr:     true,
+		},
+		{
+			name:        "missing closing brace after matching key returns error",
+			raw:         `{"model":"allowed"`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model":"allowed"`,
+			wantChanged: false,
+			wantErr:     true,
+		},
+		{
+			name:        "missing value after colon returns error",
+			raw:         `{"model":"allowed","other":}`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model":"allowed","other":}`,
+			wantChanged: false,
+			wantErr:     true,
+		},
+		{
+			name:        "invalid escape in string value returns error",
+			raw:         `{"model":"bad\q","model":"good"}`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model":"bad\q","model":"good"}`,
+			wantChanged: false,
+			wantErr:     true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(tc.raw)
+			out, changed, err := ReplaceTopLevelStringField(raw, tc.field, tc.newValue)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got out=%q changed=%v", out, changed)
+				}
+				if changed || string(out) != tc.wantOut {
+					t.Fatalf("on error expected unchanged raw, got out=%q changed=%v", out, changed)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if changed != tc.wantChanged || string(out) != tc.wantOut {
+				t.Fatalf("got (%q, %v), want (%q, %v)", out, changed, tc.wantOut, tc.wantChanged)
+			}
+		})
+	}
+}
+
 func TestEnsureVertexContentRoles(t *testing.T) {
 	withRole := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
 	out, changed, err := EnsureVertexContentRoles(withRole)
