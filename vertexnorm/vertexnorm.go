@@ -225,23 +225,38 @@ func BuildVertexExpressURL(aiStudioPath, rawQuery, apiKey string) (string, error
 }
 
 // ReplaceTopLevelStringField locates a top-level string field inside a JSON
-// object and replaces ONLY its string literal byte span, preserving all other
+// object and replaces ONLY its value byte spans, preserving all other
 // bytes, whitespace, key ordering, and nested payloads bit-for-bit.
-// This protects Gemini 4's 95% implicit prefix cache on Fast-Path traffic.
+// If the field appears multiple times at the top level, the last occurrence
+// determines whether the field is a string (matching last-key-wins JSON
+// semantics), and every matching top-level span is rewritten in one
+// left-to-right pass so both first-key-wins and last-key-wins parsers observe
+// newValue. This protects Gemini 4's 95% implicit prefix cache on Fast-Path traffic.
 func ReplaceTopLevelStringField(raw []byte, fieldName, newValue string) ([]byte, bool, error) {
-	valStart, valEnd, found, err := findTopLevelValueSpan(raw, fieldName)
-	if err != nil || !found {
+	spans, err := findTopLevelValueSpans(raw, fieldName)
+	if err != nil || len(spans) == 0 {
 		return raw, false, err
 	}
-	if valStart >= valEnd || raw[valStart] != '"' {
+	last := spans[len(spans)-1]
+	if last.start >= last.end || raw[last.start] != '"' {
 		return raw, false, nil
 	}
 
-	var current string
-	if err := json.Unmarshal(raw[valStart:valEnd], &current); err != nil {
-		return raw, false, err
+	allEqual := true
+	for _, sp := range spans {
+		if sp.start >= sp.end || raw[sp.start] != '"' {
+			allEqual = false
+			continue
+		}
+		var current string
+		if err := json.Unmarshal(raw[sp.start:sp.end], &current); err != nil {
+			return raw, false, err
+		}
+		if current != newValue {
+			allEqual = false
+		}
 	}
-	if current == newValue {
+	if allEqual {
 		return raw, false, nil
 	}
 
@@ -250,14 +265,23 @@ func ReplaceTopLevelStringField(raw []byte, fieldName, newValue string) ([]byte,
 		return raw, false, err
 	}
 
-	out := make([]byte, 0, len(raw)-(valEnd-valStart)+len(encoded))
-	out = append(out, raw[:valStart]...)
-	out = append(out, encoded...)
-	out = append(out, raw[valEnd:]...)
+	totalDelta := 0
+	for _, sp := range spans {
+		totalDelta += len(encoded) - (sp.end - sp.start)
+	}
+	out := make([]byte, 0, len(raw)+totalDelta)
+	cursor := 0
+	for _, sp := range spans {
+		out = append(out, raw[cursor:sp.start]...)
+		out = append(out, encoded...)
+		cursor = sp.end
+	}
+	out = append(out, raw[cursor:]...)
 	return out, true, nil
 }
 
 // ExtractTopLevelStringField reads a top-level string field without parsing the full JSON tree.
+// If the key appears multiple times at the top level, the last occurrence wins.
 func ExtractTopLevelStringField(raw []byte, fieldName string) (string, bool) {
 	valStart, valEnd, found, err := findTopLevelValueSpan(raw, fieldName)
 	if err != nil || !found || valStart >= valEnd || raw[valStart] != '"' {
@@ -271,6 +295,7 @@ func ExtractTopLevelStringField(raw []byte, fieldName string) (string, bool) {
 }
 
 // ExtractTopLevelBoolField reads a top-level boolean field without parsing the full JSON tree.
+// If the key appears multiple times at the top level, the last occurrence wins.
 func ExtractTopLevelBoolField(raw []byte, fieldName string) (bool, bool) {
 	valStart, valEnd, found, err := findTopLevelValueSpan(raw, fieldName)
 	if err != nil || !found || valStart >= valEnd {
@@ -286,45 +311,59 @@ func ExtractTopLevelBoolField(raw []byte, fieldName string) (bool, bool) {
 	return false, false
 }
 
+type valueSpan struct {
+	start int
+	end   int
+}
+
 // findTopLevelValueSpan scans a JSON object at depth 1 and returns the exact
-// byte offsets [start, end) of the value associated with targetKey.
+// byte offsets [start, end) of the final value associated with targetKey
+// (matching last-key-wins JSON semantics).
 func findTopLevelValueSpan(raw []byte, targetKey string) (int, int, bool, error) {
+	spans, err := findTopLevelValueSpans(raw, targetKey)
+	if err != nil || len(spans) == 0 {
+		return 0, 0, false, err
+	}
+	last := spans[len(spans)-1]
+	return last.start, last.end, true, nil
+}
+
+// findTopLevelValueSpans scans a JSON object at depth 1 through its closing
+// brace and collects the exact byte offsets [start, end) of every value
+// associated with targetKey in source order.
+func findTopLevelValueSpans(raw []byte, targetKey string) ([]valueSpan, error) {
 	i := skipWS(raw, 0)
 	if i >= len(raw) || raw[i] != '{' {
-		return 0, 0, false, nil
+		return nil, nil
 	}
-	i++
+	i = skipWS(raw, i+1)
+	if i >= len(raw) {
+		return nil, fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
+	}
+	if raw[i] == '}' {
+		return nil, nil
+	}
 
+	var spans []valueSpan
 	for {
-		i = skipWS(raw, i)
-		if i >= len(raw) {
-			return 0, 0, false, fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
-		}
-		if raw[i] == '}' {
-			return 0, 0, false, nil
-		}
-		if raw[i] == ',' {
-			i++
-			continue
-		}
 		if raw[i] != '"' {
-			return 0, 0, false, fmt.Errorf("vertexnorm: expected key string at offset %d", i)
+			return nil, fmt.Errorf("vertexnorm: expected key string at offset %d", i)
 		}
 
 		keyStart := i
 		keyEnd, err := scanJSONStringEnd(raw, i)
 		if err != nil {
-			return 0, 0, false, err
+			return nil, err
 		}
 		i = skipWS(raw, keyEnd)
 		if i >= len(raw) || raw[i] != ':' {
-			return 0, 0, false, fmt.Errorf("vertexnorm: expected ':' at offset %d", i)
+			return nil, fmt.Errorf("vertexnorm: expected ':' at offset %d", i)
 		}
 		i = skipWS(raw, i+1)
 		valStart := i
 		valEnd, err := scanJSONValueEnd(raw, valStart)
 		if err != nil {
-			return 0, 0, false, err
+			return nil, err
 		}
 
 		// Fast path comparison for unescaped keys.
@@ -334,15 +373,30 @@ func findTopLevelValueSpan(raw []byte, targetKey string) (int, int, bool, error)
 			matched = string(inner) == targetKey
 		} else {
 			var decodedKey string
-			if json.Unmarshal(raw[keyStart:keyEnd], &decodedKey) == nil && decodedKey == targetKey {
-				matched = true
+			if err := json.Unmarshal(raw[keyStart:keyEnd], &decodedKey); err != nil {
+				return nil, err
 			}
+			matched = decodedKey == targetKey
 		}
 
 		if matched {
-			return valStart, valEnd, true, nil
+			spans = append(spans, valueSpan{start: valStart, end: valEnd})
 		}
-		i = valEnd
+
+		i = skipWS(raw, valEnd)
+		if i >= len(raw) {
+			return nil, fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
+		}
+		if raw[i] == '}' {
+			return spans, nil
+		}
+		if raw[i] != ',' {
+			return nil, fmt.Errorf("vertexnorm: expected ',' or '}' at offset %d", i)
+		}
+		i = skipWS(raw, i+1)
+		if i >= len(raw) {
+			return nil, fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
+		}
 	}
 }
 
@@ -406,9 +460,13 @@ func scanJSONValueEnd(b []byte, i int) (int, error) {
 		}
 		return 0, fmt.Errorf("vertexnorm: unterminated composite value")
 	default:
+		start := i
 		for i < len(b) {
 			switch b[i] {
 			case ',', '}', ']', ' ', '\t', '\r', '\n':
+				if i == start {
+					return 0, fmt.Errorf("vertexnorm: expected value at offset %d", start)
+				}
 				return i, nil
 			}
 			i++
