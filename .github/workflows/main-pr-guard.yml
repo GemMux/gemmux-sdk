@@ -1,7 +1,7 @@
 name: main-pr-guard
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [ "main" ]
     types: [ opened, reopened, edited, synchronize ]
 
@@ -41,39 +41,43 @@ jobs:
             }
 
             const marker = '<!-- main-pr-guard -->';
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: pr.number,
-              per_page: 100,
-            });
-
-            const alreadyCommented = comments.some(
-              (c) => typeof c.body === 'string' && c.body.includes(marker)
-            );
-
-            if (!alreadyCommented) {
-              const body = [
-                marker,
-                `> [!IMPORTANT]`,
-                `> **Please target the \`${allowedBranch}\` branch instead of \`${baseRef}\` / 请将此 PR 的目标分支改为 \`${allowedBranch}\`**`,
-                ``,
-                `The \`${baseRef}\` branch is reserved exclusively for release merges from \`${allowedBranch}\`. All feature, fix, documentation, and dependency pull requests should target \`${allowedBranch}\`.`,
-                ``,
-                `\`${baseRef}\` 分支仅用于从 \`${allowedBranch}\` 合并发布正式版本。所有功能开发、缺陷修复、文档更新与依赖升级 PR 请提交至 \`${allowedBranch}\` 分支。`,
-                ``,
-                `**How to fix without reopening / 无需重开 PR，原地修改方法：**`,
-                `1. Click **Edit** next to the PR title at the top right / 点击本页右上角 PR 标题旁的 **Edit** 按钮。`,
-                `2. Change the **base** branch dropdown from \`${baseRef}\` to \`${allowedBranch}\` / 将 **base** 目标分支从 \`${baseRef}\` 切换为 \`${allowedBranch}\`。`,
-                `3. Confirm the change (rebase onto \`${allowedBranch}\` if needed) / 确认保存即可（如有需要再基于 \`${allowedBranch}\` 变基）。`,
-              ].join('\n');
-
-              await github.rest.issues.createComment({
+            try {
+              const { data: comments } = await github.rest.issues.listComments({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 issue_number: pr.number,
-                body,
+                per_page: 100,
               });
+
+              const alreadyCommented = comments.some(
+                (c) => typeof c.body === 'string' && c.body.includes(marker)
+              );
+
+              if (!alreadyCommented) {
+                const body = [
+                  marker,
+                  `> [!IMPORTANT]`,
+                  `> **Please target the \`${allowedBranch}\` branch instead of \`${baseRef}\` / 请将此 PR 的目标分支改为 \`${allowedBranch}\`**`,
+                  ``,
+                  `The \`${baseRef}\` branch is reserved exclusively for release merges from \`${allowedBranch}\`. All feature, fix, documentation, and dependency pull requests should target \`${allowedBranch}\`.`,
+                  ``,
+                  `\`${baseRef}\` 分支仅用于从 \`${allowedBranch}\` 合并发布正式版本。所有功能开发、缺陷修复、文档更新与依赖升级 PR 请提交至 \`${allowedBranch}\` 分支。`,
+                  ``,
+                  `**How to fix without reopening / 无需重开 PR，原地修改方法：**`,
+                  `1. Click **Edit** next to the PR title at the top right / 点击本页右上角 PR 标题旁的 **Edit** 按钮。`,
+                  `2. Change the **base** branch dropdown from \`${baseRef}\` to \`${allowedBranch}\` / 将 **base** 目标分支从 \`${baseRef}\` 切换为 \`${allowedBranch}\`。`,
+                  `3. Confirm the change (rebase onto \`${allowedBranch}\` if needed) / 确认保存即可（如有需要再基于 \`${allowedBranch}\` 变基）。`,
+                ].join('\n');
+
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: pr.number,
+                  body,
+                });
+              }
+            } catch (err) {
+              core.warning(`Could not post PR guidance comment (expected for read-only fork PR tokens): ${err.message}`);
             }
 
             await core.summary
