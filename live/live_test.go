@@ -1,6 +1,7 @@
 package live
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 )
@@ -390,6 +391,193 @@ func TestBuildUpstreamWSURLErrors(t *testing.T) {
 			)
 			if err == nil {
 				t.Fatalf("expected error, got nil (url=%q hdrs=%v)", gotURL, gotHdrs)
+			}
+		})
+	}
+}
+
+func TestTapServerFrame(t *testing.T) {
+	tests := []struct {
+		name  string
+		frame string
+		want  FrameTelemetry
+	}{
+		{
+			name:  "bidi usageMetadata responseTokenCount fallback",
+			frame: `{"usageMetadata":{"promptTokenCount":120,"responseTokenCount":85,"thoughtsTokenCount":15,"cachedContentTokenCount":30}}`,
+			want: FrameTelemetry{
+				PromptTokens:   120,
+				CachedTokens:   30,
+				OutputTokens:   85,
+				ThinkingTokens: 15,
+			},
+		},
+		{
+			name:  "bidi usageMetadata responseTokenCount only",
+			frame: `{"usageMetadata":{"responseTokenCount":64}}`,
+			want: FrameTelemetry{
+				OutputTokens: 64,
+			},
+		},
+		{
+			name:  "bidi usageMetadata candidatesTokenCount takes precedence over responseTokenCount",
+			frame: `{"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":40,"responseTokenCount":99}}`,
+			want: FrameTelemetry{
+				PromptTokens: 50,
+				OutputTokens: 40,
+			},
+		},
+		{
+			name:  "bidi usageMetadata cached-only frame",
+			frame: `{"usageMetadata":{"cachedContentTokenCount":256}}`,
+			want: FrameTelemetry{
+				CachedTokens: 256,
+			},
+		},
+		{
+			name:  "bidi usageMetadata thinking-only frame",
+			frame: `{"usageMetadata":{"thoughtsTokenCount":180}}`,
+			want: FrameTelemetry{
+				ThinkingTokens: 180,
+			},
+		},
+		{
+			name:  "top-level usage thinking-only frame",
+			frame: `{"type":"interaction.status_update","interaction_id":"int_think","usage":{"total_thought_tokens":420}}`,
+			want: FrameTelemetry{
+				InteractionID:  "int_think",
+				ThinkingTokens: 420,
+			},
+		},
+		{
+			name:  "top-level usage cached-only frame",
+			frame: `{"type":"interaction.status_update","interaction_id":"int_cache","usage":{"total_cached_tokens":512}}`,
+			want: FrameTelemetry{
+				InteractionID: "int_cache",
+				CachedTokens:  512,
+			},
+		},
+		{
+			name:  "nested interaction usage durations and tokens",
+			frame: `{"type":"interaction.completed","interaction":{"id":"int_nested_1","status":"completed","usage":{"total_input_tokens":100,"total_cached_tokens":20,"total_output_tokens":55,"total_thought_tokens":12,"audio_seconds":18.5,"video_seconds":6.25,"standby_seconds":3.5}}}`,
+			want: FrameTelemetry{
+				InteractionID:  "int_nested_1",
+				Status:         "completed",
+				PromptTokens:   100,
+				CachedTokens:   20,
+				OutputTokens:   55,
+				ThinkingTokens: 12,
+				AudioSeconds:   18.5,
+				VideoSeconds:   6.25,
+				StandbySeconds: 3.5,
+			},
+		},
+		{
+			name:  "nested interaction usage thinking-only frame",
+			frame: `{"interaction":{"id":"int_nested_think","usage":{"total_thought_tokens":95}}}`,
+			want: FrameTelemetry{
+				InteractionID:  "int_nested_think",
+				ThinkingTokens: 95,
+			},
+		},
+		{
+			name:  "nested interaction usage cached-only frame",
+			frame: `{"interaction":{"id":"int_nested_cache","usage":{"total_cached_tokens":77}}}`,
+			want: FrameTelemetry{
+				InteractionID: "int_nested_cache",
+				CachedTokens:  77,
+			},
+		},
+		{
+			name:  "nested interaction usage duration-only frame",
+			frame: `{"interaction":{"id":"int_nested_dur","usage":{"audio_seconds":12.0,"video_seconds":4.5,"standby_seconds":1.25}}}`,
+			want: FrameTelemetry{
+				InteractionID:  "int_nested_dur",
+				AudioSeconds:   12.0,
+				VideoSeconds:   4.5,
+				StandbySeconds: 1.25,
+			},
+		},
+		{
+			name:  "top-level usage durations take precedence with nested fallback for zero fields",
+			frame: `{"usage":{"audio_seconds":30.0},"interaction":{"id":"int_mix","usage":{"audio_seconds":10.0,"video_seconds":7.5,"standby_seconds":2.0}}}`,
+			want: FrameTelemetry{
+				InteractionID:  "int_mix",
+				AudioSeconds:   30.0,
+				VideoSeconds:   7.5,
+				StandbySeconds: 2.0,
+			},
+		},
+		{
+			name:  "top-level status without nested interaction",
+			frame: `{"type":"session.update","status":"in_progress"}`,
+			want: FrameTelemetry{
+				Status: "in_progress",
+			},
+		},
+		{
+			name:  "top-level status takes precedence over nested interaction status",
+			frame: `{"status":"failed","interaction":{"id":"int_stat","status":"in_progress"}}`,
+			want: FrameTelemetry{
+				InteractionID: "int_stat",
+				Status:        "failed",
+			},
+		},
+		{
+			name:  "standalone session_duration_seconds frame",
+			frame: `{"type":"session.heartbeat","session_duration_seconds":42.75}`,
+			want: FrameTelemetry{
+				AudioSeconds: 42.75,
+			},
+		},
+		{
+			name:  "leading spaces tabs and newlines",
+			frame: " \t\r\n  {\"interaction_id\":\"int_ws\",\"status\":\"completed\",\"usage\":{\"total_output_tokens\":88,\"audio_seconds\":9.5}} \n",
+			want: FrameTelemetry{
+				InteractionID: "int_ws",
+				Status:        "completed",
+				OutputTokens:  88,
+				AudioSeconds:  9.5,
+			},
+		},
+		{
+			name:  "pure audio frame hits fast skip path",
+			frame: `{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAA"}}]},"turnComplete":false}}`,
+			want:  FrameTelemetry{},
+		},
+		{
+			name:  "empty frame",
+			frame: "",
+			want:  FrameTelemetry{},
+		},
+		{
+			name:  "whitespace-only frame",
+			frame: "  \t\n  ",
+			want:  FrameTelemetry{},
+		},
+		{
+			name:  "non-object json frame",
+			frame: `  ["usage", "status"]`,
+			want:  FrameTelemetry{},
+		},
+		{
+			name:  "malformed json with telemetry keyword",
+			frame: `{"usage": {broken`,
+			want:  FrameTelemetry{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			in := []byte(tc.frame)
+			orig := append([]byte(nil), in...)
+
+			got := TapServerFrame(in)
+			if got != tc.want {
+				t.Fatalf("TapServerFrame mismatch:\n got:  %+v\n want: %+v", got, tc.want)
+			}
+			if !bytes.Equal(in, orig) {
+				t.Fatalf("TapServerFrame mutated caller input slice: got %q, want %q", in, orig)
 			}
 		})
 	}

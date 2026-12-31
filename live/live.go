@@ -259,50 +259,58 @@ func isValidVertexLocation(loc string) bool {
 	return true
 }
 
+type serverFrameUsage struct {
+	TotalInputTokens   int64   `json:"total_input_tokens"`
+	TotalCachedTokens  int64   `json:"total_cached_tokens"`
+	TotalOutputTokens  int64   `json:"total_output_tokens"`
+	TotalThoughtTokens int64   `json:"total_thought_tokens"`
+	AudioSeconds       float64 `json:"audio_seconds"`
+	VideoSeconds       float64 `json:"video_seconds"`
+	StandbySeconds     float64 `json:"standby_seconds"`
+}
+
+func (u serverFrameUsage) hasTokens() bool {
+	return u.TotalInputTokens > 0 ||
+		u.TotalCachedTokens > 0 ||
+		u.TotalOutputTokens > 0 ||
+		u.TotalThoughtTokens > 0
+}
+
 // TapServerFrame extracts non-destructive usage, status, and duration telemetry from server JSON frames.
 func TapServerFrame(frame []byte) FrameTelemetry {
 	var t FrameTelemetry
-	if len(frame) == 0 || frame[0] != '{' {
+	trimmed := bytes.TrimSpace(frame)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return t
 	}
 	// Quick skip for pure audio output frames lacking usage/status metadata.
-	if !bytes.Contains(frame, []byte("usage")) &&
-		!bytes.Contains(frame, []byte("interaction")) &&
-		!bytes.Contains(frame, []byte("status")) {
+	if !bytes.Contains(trimmed, []byte("usage")) &&
+		!bytes.Contains(trimmed, []byte("interaction")) &&
+		!bytes.Contains(trimmed, []byte("status")) &&
+		!bytes.Contains(trimmed, []byte("session_duration_seconds")) {
 		return t
 	}
 
 	var parsed struct {
 		Type          string `json:"type"`
+		Status        string `json:"status"`
 		InteractionID string `json:"interaction_id"`
 		Interaction   struct {
-			ID     string `json:"id"`
-			Status string `json:"status"`
-			Usage  struct {
-				TotalInputTokens   int64 `json:"total_input_tokens"`
-				TotalCachedTokens  int64 `json:"total_cached_tokens"`
-				TotalOutputTokens  int64 `json:"total_output_tokens"`
-				TotalThoughtTokens int64 `json:"total_thought_tokens"`
-			} `json:"usage"`
+			ID     string           `json:"id"`
+			Status string           `json:"status"`
+			Usage  serverFrameUsage `json:"usage"`
 		} `json:"interaction"`
 		UsageMetadata struct {
 			PromptTokenCount        int64 `json:"promptTokenCount"`
 			CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
 			CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+			ResponseTokenCount      int64 `json:"responseTokenCount"`
 			ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
 		} `json:"usageMetadata"`
-		Usage struct {
-			TotalInputTokens   int64   `json:"total_input_tokens"`
-			TotalCachedTokens  int64   `json:"total_cached_tokens"`
-			TotalOutputTokens  int64   `json:"total_output_tokens"`
-			TotalThoughtTokens int64   `json:"total_thought_tokens"`
-			AudioSeconds       float64 `json:"audio_seconds"`
-			VideoSeconds       float64 `json:"video_seconds"`
-			StandbySeconds     float64 `json:"standby_seconds"`
-		} `json:"usage"`
-		SessionDurationSeconds float64 `json:"session_duration_seconds"`
+		Usage                  serverFrameUsage `json:"usage"`
+		SessionDurationSeconds float64          `json:"session_duration_seconds"`
 	}
-	if json.Unmarshal(frame, &parsed) != nil {
+	if json.Unmarshal(trimmed, &parsed) != nil {
 		return t
 	}
 
@@ -310,19 +318,29 @@ func TapServerFrame(frame []byte) FrameTelemetry {
 	if t.InteractionID == "" {
 		t.InteractionID = parsed.Interaction.ID
 	}
-	t.Status = parsed.Interaction.Status
+	t.Status = parsed.Status
+	if t.Status == "" {
+		t.Status = parsed.Interaction.Status
+	}
 
-	if parsed.UsageMetadata.PromptTokenCount > 0 || parsed.UsageMetadata.CandidatesTokenCount > 0 || parsed.UsageMetadata.ThoughtsTokenCount > 0 {
+	if parsed.UsageMetadata.PromptTokenCount > 0 ||
+		parsed.UsageMetadata.CachedContentTokenCount > 0 ||
+		parsed.UsageMetadata.CandidatesTokenCount > 0 ||
+		parsed.UsageMetadata.ResponseTokenCount > 0 ||
+		parsed.UsageMetadata.ThoughtsTokenCount > 0 {
 		t.PromptTokens = parsed.UsageMetadata.PromptTokenCount
 		t.CachedTokens = parsed.UsageMetadata.CachedContentTokenCount
 		t.OutputTokens = parsed.UsageMetadata.CandidatesTokenCount
+		if t.OutputTokens == 0 {
+			t.OutputTokens = parsed.UsageMetadata.ResponseTokenCount
+		}
 		t.ThinkingTokens = parsed.UsageMetadata.ThoughtsTokenCount
-	} else if parsed.Usage.TotalInputTokens > 0 || parsed.Usage.TotalOutputTokens > 0 || parsed.Usage.TotalThoughtTokens > 0 {
+	} else if parsed.Usage.hasTokens() {
 		t.PromptTokens = parsed.Usage.TotalInputTokens
 		t.CachedTokens = parsed.Usage.TotalCachedTokens
 		t.OutputTokens = parsed.Usage.TotalOutputTokens
 		t.ThinkingTokens = parsed.Usage.TotalThoughtTokens
-	} else if parsed.Interaction.Usage.TotalInputTokens > 0 || parsed.Interaction.Usage.TotalOutputTokens > 0 {
+	} else if parsed.Interaction.Usage.hasTokens() {
 		t.PromptTokens = parsed.Interaction.Usage.TotalInputTokens
 		t.CachedTokens = parsed.Interaction.Usage.TotalCachedTokens
 		t.OutputTokens = parsed.Interaction.Usage.TotalOutputTokens
@@ -330,11 +348,20 @@ func TapServerFrame(frame []byte) FrameTelemetry {
 	}
 
 	t.AudioSeconds = parsed.Usage.AudioSeconds
+	if t.AudioSeconds == 0 {
+		t.AudioSeconds = parsed.Interaction.Usage.AudioSeconds
+	}
 	if t.AudioSeconds == 0 && parsed.SessionDurationSeconds > 0 {
 		t.AudioSeconds = parsed.SessionDurationSeconds
 	}
 	t.VideoSeconds = parsed.Usage.VideoSeconds
+	if t.VideoSeconds == 0 {
+		t.VideoSeconds = parsed.Interaction.Usage.VideoSeconds
+	}
 	t.StandbySeconds = parsed.Usage.StandbySeconds
+	if t.StandbySeconds == 0 {
+		t.StandbySeconds = parsed.Interaction.Usage.StandbySeconds
+	}
 	return t
 }
 
