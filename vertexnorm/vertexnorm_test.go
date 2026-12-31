@@ -41,6 +41,258 @@ func TestBuildVertexURL(t *testing.T) {
 	if gotDecEU != wantDecEU {
 		t.Fatalf("got %q, want %q", gotDecEU, wantDecEU)
 	}
+
+	validCases := []struct {
+		name      string
+		projectID string
+		location  string
+		path      string
+		rawQuery  string
+		want      string
+	}{
+		{
+			name:      "empty location defaults to global",
+			projectID: "my-proj",
+			location:  "  ",
+			path:      "/v1beta/models",
+			rawQuery:  "",
+			want:      "https://aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/global/publishers/google/models",
+		},
+		{
+			name:      "exact v1 models routes under publishers/google/models",
+			projectID: "my-proj",
+			location:  "us-central1",
+			path:      "/v1/models",
+			rawQuery:  "pageSize=10",
+			want:      "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/us-central1/publishers/google/models?pageSize=10",
+		},
+		{
+			name:      "uppercase regional location normalized in host and path",
+			projectID: "my-proj",
+			location:  "  US-CENTRAL1 ",
+			path:      "/v1beta/models/gemini-2.5-pro:generateContent",
+			rawQuery:  "",
+			want:      "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent",
+		},
+		{
+			name:      "uppercase GLOBAL decisions routes to us rep host",
+			projectID: "my-proj",
+			location:  "GLOBAL",
+			path:      "/v1beta/decisions",
+			rawQuery:  "",
+			want:      "https://aiplatform.us.rep.googleapis.com/v1beta1/projects/my-proj/locations/us/decisions",
+		},
+		{
+			name:      "uppercase US decisions routes to us rep host",
+			projectID: "my-proj",
+			location:  "US",
+			path:      "/v1beta/decisions",
+			rawQuery:  "",
+			want:      "https://aiplatform.us.rep.googleapis.com/v1beta1/projects/my-proj/locations/us/decisions",
+		},
+		{
+			name:      "uppercase EU decisions routes to eu rep host",
+			projectID: "my-proj",
+			location:  "EU",
+			path:      "/v1beta/decisions",
+			rawQuery:  "",
+			want:      "https://aiplatform.eu.rep.googleapis.com/v1beta1/projects/my-proj/locations/eu/decisions",
+		},
+		{
+			name:      "regional decisions uses lowercase regional host",
+			projectID: "my-proj",
+			location:  "US-EAST4",
+			path:      "/v1beta/decisions",
+			rawQuery:  "",
+			want:      "https://us-east4-aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/us-east4/decisions",
+		},
+		{
+			name:      "legacy domain-scoped projectID supported",
+			projectID: "example.com:my-proj",
+			location:  "global",
+			path:      "/v1beta/models",
+			rawQuery:  "",
+			want:      "https://aiplatform.googleapis.com/v1beta1/projects/example.com:my-proj/locations/global/publishers/google/models",
+		},
+		{
+			name:      "openai exact path routes to endpoints/openapi",
+			projectID: "my-proj",
+			location:  "us-central1",
+			path:      "/v1beta/openai",
+			rawQuery:  "",
+			want:      "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/us-central1/endpoints/openapi",
+		},
+		{
+			name:      "openai chat completions routes to endpoints/openapi",
+			projectID: "my-proj",
+			location:  "us-central1",
+			path:      "/v1beta/openai/chat/completions",
+			rawQuery:  "key=drop-me",
+			want:      "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/us-central1/endpoints/openapi/chat/completions",
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := BuildVertexURL(tc.projectID, tc.location, tc.path, tc.rawQuery)
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name      string
+		projectID string
+		location  string
+		path      string
+		rawQuery  string
+	}{
+		{name: "empty projectID", projectID: "   ", location: "global", path: "/v1beta/models"},
+		{name: "dot projectID", projectID: ".", location: "global", path: "/v1beta/models"},
+		{name: "dotdot projectID", projectID: "..", location: "global", path: "/v1beta/models"},
+		{name: "slash in projectID", projectID: "my-proj/../other", location: "global", path: "/v1beta/models"},
+		{name: "backslash in projectID", projectID: `my-proj\other`, location: "global", path: "/v1beta/models"},
+		{name: "question mark in projectID", projectID: "my-proj?a=1", location: "global", path: "/v1beta/models"},
+		{name: "hash in projectID", projectID: "my-proj#frag", location: "global", path: "/v1beta/models"},
+		{name: "percent in projectID", projectID: "my-proj%2f..", location: "global", path: "/v1beta/models"},
+		{name: "at sign in projectID", projectID: "my-proj@evil.com", location: "global", path: "/v1beta/models"},
+		{name: "space in projectID", projectID: "my proj", location: "global", path: "/v1beta/models"},
+		{name: "control char in projectID", projectID: "my-proj\nid", location: "global", path: "/v1beta/models"},
+		{name: "host injection hash in location", projectID: "my-proj", location: "evil.com#", path: "/v1beta/models"},
+		{name: "host injection slash in location", projectID: "my-proj", location: "evil.com/path", path: "/v1beta/models"},
+		{name: "host injection query in location", projectID: "my-proj", location: "evil.com?x=1", path: "/v1beta/models"},
+		{name: "host injection userinfo in location", projectID: "my-proj", location: "user@evil.com", path: "/v1beta/models"},
+		{name: "dot in location", projectID: "my-proj", location: "us.central1", path: "/v1beta/models"},
+		{name: "leading hyphen in location", projectID: "my-proj", location: "-us-central1", path: "/v1beta/models"},
+		{name: "trailing hyphen in location", projectID: "my-proj", location: "us-central1-", path: "/v1beta/models"},
+		{name: "underscore in location", projectID: "my-proj", location: "us_central1", path: "/v1beta/models"},
+		{name: "space in location", projectID: "my-proj", location: "us central1", path: "/v1beta/models"},
+		{name: "embedded query in path", projectID: "my-proj", location: "global", path: "/v1beta/models?key=leaked"},
+		{name: "embedded fragment in path", projectID: "my-proj", location: "global", path: "/v1beta/models#frag"},
+		{name: "backslash in path", projectID: "my-proj", location: "global", path: `/v1beta/models\evil`},
+		{name: "control char in path", projectID: "my-proj", location: "global", path: "/v1beta/models\r\nX-Injected: 1"},
+		{name: "dotdot segment in path", projectID: "my-proj", location: "global", path: "/v1beta/models/../../other"},
+		{name: "encoded dotdot segment in path", projectID: "my-proj", location: "global", path: "/v1beta/models/%2e%2e/other"},
+		{name: "malformed percent encoding in rawQuery", projectID: "my-proj", location: "global", path: "/v1beta/models", rawQuery: "alt=%ZZ"},
+		{name: "semicolon separator in rawQuery", projectID: "my-proj", location: "global", path: "/v1beta/models", rawQuery: "a=1;b=2"},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			got, err := BuildVertexURL(tc.projectID, tc.location, tc.path, tc.rawQuery)
+			if err == nil {
+				t.Fatalf("expected error for %s, got url %q", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestBuildVertexExpressURL(t *testing.T) {
+	validCases := []struct {
+		name     string
+		path     string
+		rawQuery string
+		apiKey   string
+		want     string
+	}{
+		{
+			name:     "models list with query and apiKey",
+			path:     "/v1beta/models",
+			rawQuery: "pageSize=1",
+			apiKey:   "express-key",
+			want:     "https://aiplatform.googleapis.com/v1/publishers/google/models?key=express-key&pageSize=1",
+		},
+		{
+			name:     "model generateContent with v1 prefix",
+			path:     "/v1/models/gemini-2.5-pro:generateContent",
+			rawQuery: "",
+			apiKey:   "express-key",
+			want:     "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-pro:generateContent?key=express-key",
+		},
+		{
+			name:     "openai exact path routes to v1beta1 endpoints/openapi",
+			path:     "/v1beta/openai",
+			rawQuery: "",
+			apiKey:   "express-key",
+			want:     "https://aiplatform.googleapis.com/v1beta1/endpoints/openapi?key=express-key",
+		},
+		{
+			name:     "openai chat completions routes to v1beta1 endpoints/openapi",
+			path:     "/v1beta/openai/chat/completions",
+			rawQuery: "alt=sse&key=incoming-key",
+			apiKey:   "express-key",
+			want:     "https://aiplatform.googleapis.com/v1beta1/endpoints/openapi/chat/completions?alt=sse&key=express-key",
+		},
+		{
+			name:     "interactions routes to v1beta1",
+			path:     "/v1beta/interactions",
+			rawQuery: "",
+			apiKey:   "express-key",
+			want:     "https://aiplatform.googleapis.com/v1beta1/interactions?key=express-key",
+		},
+		{
+			name:     "decisions routes to v1beta1",
+			path:     "/v1beta/decisions",
+			rawQuery: "",
+			apiKey:   "express-key",
+			want:     "https://aiplatform.googleapis.com/v1beta1/decisions?key=express-key",
+		},
+		{
+			name:     "empty apiKey strips incoming key query param while keeping other params",
+			path:     "/v1beta/models",
+			rawQuery: "key=leaked-key&pageSize=5",
+			apiKey:   "",
+			want:     "https://aiplatform.googleapis.com/v1/publishers/google/models?pageSize=5",
+		},
+		{
+			name:     "empty apiKey strips sole incoming key query param cleanly",
+			path:     "/v1beta/models",
+			rawQuery: "key=leaked-key",
+			apiKey:   "",
+			want:     "https://aiplatform.googleapis.com/v1/publishers/google/models",
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := BuildVertexExpressURL(tc.path, tc.rawQuery, tc.apiKey)
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name     string
+		path     string
+		rawQuery string
+		apiKey   string
+	}{
+		{name: "embedded query in path", path: "/v1beta/models?key=leaked", apiKey: "k"},
+		{name: "embedded fragment in path", path: "/v1beta/models#frag", apiKey: "k"},
+		{name: "backslash in path", path: `/v1beta/openai\chat`, apiKey: "k"},
+		{name: "control char in path", path: "/v1beta/models\nfoo", apiKey: "k"},
+		{name: "dotdot segment in path", path: "/v1beta/openai/../models", apiKey: "k"},
+		{name: "encoded dotdot segment in path", path: "/v1beta/openai/%2e%2e/models", apiKey: "k"},
+		{name: "malformed percent encoding in rawQuery", path: "/v1beta/models", rawQuery: "pageSize=%ZZ", apiKey: "k"},
+		{name: "semicolon separator in rawQuery", path: "/v1beta/models", rawQuery: "a=1;b=2", apiKey: "k"},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			got, err := BuildVertexExpressURL(tc.path, tc.rawQuery, tc.apiKey)
+			if err == nil {
+				t.Fatalf("expected error for %s, got url %q", tc.name, got)
+			}
+		})
+	}
 }
 
 func TestRegionForModel(t *testing.T) {

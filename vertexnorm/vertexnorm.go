@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"unicode"
 )
 
 // RegionForModel returns the effective Vertex AI location for a model.
@@ -35,6 +36,79 @@ func IsDecisionV1Model(model string) bool {
 	return strings.HasPrefix(lower, "gemini-decision-1")
 }
 
+func validateVertexProjectID(projectID string) error {
+	if projectID == "." || projectID == ".." {
+		return fmt.Errorf("vertexnorm: invalid project_id %q", projectID)
+	}
+	for _, r := range projectID {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.IsSpace(r) {
+			return fmt.Errorf("vertexnorm: invalid project_id %q", projectID)
+		}
+		switch r {
+		case '/', '\\', '?', '#', '%', '@':
+			return fmt.Errorf("vertexnorm: invalid project_id %q", projectID)
+		}
+	}
+	return nil
+}
+
+func isValidVertexLocation(loc string) bool {
+	if loc == "" {
+		return false
+	}
+	for i := 0; i < len(loc); i++ {
+		c := loc[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		if c == '-' && i > 0 && i < len(loc)-1 {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func normalizeAIStudioPath(aiStudioPath string) (string, error) {
+	for _, r := range aiStudioPath {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return "", fmt.Errorf("vertexnorm: invalid aiStudioPath %q", aiStudioPath)
+		}
+		switch r {
+		case '?', '#', '\\':
+			return "", fmt.Errorf("vertexnorm: invalid aiStudioPath %q", aiStudioPath)
+		}
+	}
+
+	path := aiStudioPath
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+
+	for _, seg := range strings.Split(path, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("vertexnorm: invalid aiStudioPath %q", aiStudioPath)
+		}
+		if unescaped, err := url.PathUnescape(seg); err == nil && unescaped == ".." {
+			return "", fmt.Errorf("vertexnorm: invalid aiStudioPath %q", aiStudioPath)
+		}
+	}
+
+	// Strip leading API version (/v1beta or /v1) to normalize onto Vertex paths.
+	switch {
+	case path == "/v1beta":
+		return "", nil
+	case strings.HasPrefix(path, "/v1beta/"):
+		return strings.TrimPrefix(path, "/v1beta"), nil
+	case path == "/v1":
+		return "", nil
+	case strings.HasPrefix(path, "/v1/"):
+		return strings.TrimPrefix(path, "/v1"), nil
+	default:
+		return path, nil
+	}
+}
+
 // BuildVertexURL rewrites an AI Studio style REST path into the official
 // Google Cloud Vertex AI endpoint URL (always official googleapis.com host).
 // For /v1beta/decisions on multi-region "us"/"eu" (or "global" normalized to "us"),
@@ -44,38 +118,36 @@ func BuildVertexURL(projectID, location, aiStudioPath, rawQuery string) (string,
 	if projectID == "" {
 		return "", fmt.Errorf("vertexnorm: project_id is required")
 	}
-	loc := strings.TrimSpace(location)
+	if err := validateVertexProjectID(projectID); err != nil {
+		return "", err
+	}
+
+	loc := strings.ToLower(strings.TrimSpace(location))
 	if loc == "" {
 		loc = "global"
 	}
-
-	path := aiStudioPath
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
+	if !isValidVertexLocation(loc) {
+		return "", fmt.Errorf("vertexnorm: invalid location %q", location)
 	}
 
-	// Strip leading API version (/v1beta or /v1) to normalize onto Vertex v1beta1.
-	rest := path
-	switch {
-	case strings.HasPrefix(path, "/v1beta/"):
-		rest = strings.TrimPrefix(path, "/v1beta")
-	case strings.HasPrefix(path, "/v1/"):
-		rest = strings.TrimPrefix(path, "/v1")
+	rest, err := normalizeAIStudioPath(aiStudioPath)
+	if err != nil {
+		return "", err
 	}
 
 	var host string
 	if strings.HasPrefix(rest, "/decisions") {
-		if strings.EqualFold(loc, "global") {
+		if loc == "global" {
 			loc = "us"
 		}
-		if strings.EqualFold(loc, "us") || strings.EqualFold(loc, "eu") {
-			host = fmt.Sprintf("https://aiplatform.%s.rep.googleapis.com", strings.ToLower(loc))
+		if loc == "us" || loc == "eu" {
+			host = fmt.Sprintf("https://aiplatform.%s.rep.googleapis.com", loc)
 		} else {
 			host = fmt.Sprintf("https://%s-aiplatform.googleapis.com", loc)
 		}
 	} else {
 		host = "https://aiplatform.googleapis.com"
-		if !strings.EqualFold(loc, "global") {
+		if loc != "global" {
 			host = fmt.Sprintf("https://%s-aiplatform.googleapis.com", loc)
 		}
 	}
@@ -84,9 +156,9 @@ func BuildVertexURL(projectID, location, aiStudioPath, rawQuery string) (string,
 
 	var targetPath string
 	switch {
-	case strings.HasPrefix(rest, "/models/"):
+	case rest == "/models" || strings.HasPrefix(rest, "/models/"):
 		targetPath = prefix + "/publishers/google" + rest
-	case strings.HasPrefix(rest, "/openai/"):
+	case rest == "/openai" || strings.HasPrefix(rest, "/openai/"):
 		targetPath = prefix + "/endpoints/openapi" + strings.TrimPrefix(rest, "/openai")
 	case strings.HasPrefix(rest, "/interactions"):
 		targetPath = prefix + rest
@@ -102,10 +174,11 @@ func BuildVertexURL(projectID, location, aiStudioPath, rawQuery string) (string,
 	cleanedQuery := ""
 	if rawQuery != "" {
 		q, err := url.ParseQuery(rawQuery)
-		if err == nil {
-			q.Del("key")
-			cleanedQuery = q.Encode()
+		if err != nil {
+			return "", fmt.Errorf("vertexnorm: invalid raw query: %w", err)
 		}
+		q.Del("key")
+		cleanedQuery = q.Encode()
 	}
 
 	if cleanedQuery != "" {
@@ -116,27 +189,31 @@ func BuildVertexURL(projectID, location, aiStudioPath, rawQuery string) (string,
 
 // BuildVertexExpressURL builds a Vertex AI Express Mode URL authenticated by API key.
 func BuildVertexExpressURL(aiStudioPath, rawQuery, apiKey string) (string, error) {
-	path := aiStudioPath
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
+	rest, err := normalizeAIStudioPath(aiStudioPath)
+	if err != nil {
+		return "", err
 	}
-	rest := path
+
+	var targetPath string
 	switch {
-	case strings.HasPrefix(path, "/v1beta/"):
-		rest = strings.TrimPrefix(path, "/v1beta")
-	case strings.HasPrefix(path, "/v1/"):
-		rest = strings.TrimPrefix(path, "/v1")
-	}
-
-	targetPath := "/v1/publishers/google" + rest
-	if strings.HasPrefix(rest, "/interactions") || strings.HasPrefix(rest, "/openai/") || strings.HasPrefix(rest, "/decisions") {
+	case rest == "/openai" || strings.HasPrefix(rest, "/openai/"):
+		targetPath = "/v1beta1/endpoints/openapi" + strings.TrimPrefix(rest, "/openai")
+	case strings.HasPrefix(rest, "/interactions") || strings.HasPrefix(rest, "/decisions"):
 		targetPath = "/v1beta1" + rest
+	default:
+		targetPath = "/v1/publishers/google" + rest
 	}
 
-	q, _ := url.ParseQuery(rawQuery)
-	if q == nil {
+	var q url.Values
+	if rawQuery != "" {
+		q, err = url.ParseQuery(rawQuery)
+		if err != nil {
+			return "", fmt.Errorf("vertexnorm: invalid raw query: %w", err)
+		}
+	} else {
 		q = url.Values{}
 	}
+	q.Del("key")
 	if apiKey != "" {
 		q.Set("key", apiKey)
 	}
