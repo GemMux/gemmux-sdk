@@ -21,8 +21,12 @@ var (
 	ErrUnsupportedMIME = errors.New("unsupported MIME type for Gemini Files API")
 	// ErrMIMESpoofing is returned when the first-chunk magic bytes contradict the declared MIME category or indicate an executable/archive.
 	ErrMIMESpoofing = errors.New("file magic bytes indicate blocked binary or MIME mismatch")
-	// ErrInvalidOffset is returned when X-Goog-Upload-Offset does not match current received bytes.
+	// ErrInvalidOffset is returned when X-Goog-Upload-Offset does not match current received bytes or is invalid.
 	ErrInvalidOffset = errors.New("resumable upload offset mismatch")
+	// ErrInvalidCommand is returned when X-Goog-Upload-Command is unknown, conflicting, or the request is nil.
+	ErrInvalidCommand = errors.New("invalid resumable upload command")
+	// ErrInvalidContentLength is returned when X-Goog-Upload-Header-Content-Length or X-Goog-Upload-Content-Length is invalid or conflicting.
+	ErrInvalidContentLength = errors.New("invalid resumable upload content length")
 )
 
 // Command represents parsed X-Goog-Upload-Command actions.
@@ -39,45 +43,108 @@ type Command struct {
 }
 
 // ParseCommand inspects Google upload headers on an incoming HTTP request.
+// For backward compatibility it does not return an error; malformed, negative,
+// overflowing, or conflicting Offset or ContentLength headers are reported as -1.
 func ParseCommand(r *http.Request) Command {
+	cmd, _ := parseCommand(r)
+	return cmd
+}
+
+// ParseCommandStrict inspects Google upload headers on an incoming HTTP request
+// and validates the command tokens, command combinations, offset, and content length.
+func ParseCommandStrict(r *http.Request) (Command, error) {
+	return parseCommand(r)
+}
+
+// ValidateOffset verifies that c.Offset and expected are non-negative and equal.
+// It returns a wrapped ErrInvalidOffset on mismatch or negative values.
+func (c Command) ValidateOffset(expected int64) error {
+	if expected < 0 {
+		return fmt.Errorf("%w: expected offset %d must be non-negative", ErrInvalidOffset, expected)
+	}
+	if c.Offset < 0 {
+		return fmt.Errorf("%w: offset %d must be non-negative", ErrInvalidOffset, c.Offset)
+	}
+	if c.Offset != expected {
+		return fmt.Errorf("%w: got %d, expected %d", ErrInvalidOffset, c.Offset, expected)
+	}
+	return nil
+}
+
+func parseCommand(r *http.Request) (Command, error) {
 	cmd := Command{
-		Protocol: strings.ToLower(strings.TrimSpace(r.Header.Get("X-Goog-Upload-Protocol"))),
+		Protocol: "raw",
 	}
-	if cmd.Protocol == "" {
-		cmd.Protocol = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("uploadType")))
-	}
-	if cmd.Protocol == "" {
-		cmd.Protocol = "raw"
+	if r == nil {
+		return cmd, fmt.Errorf("%w: nil request", ErrInvalidCommand)
 	}
 
-	rawCmd := strings.ToLower(r.Header.Get("X-Goog-Upload-Command"))
-	for _, part := range strings.Split(rawCmd, ",") {
-		switch strings.TrimSpace(part) {
-		case "start":
-			cmd.Start = true
-		case "upload":
-			cmd.Upload = true
-		case "finalize":
-			cmd.Finalize = true
-		case "query":
-			cmd.Query = true
-		case "cancel":
-			cmd.Cancel = true
+	if proto := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Goog-Upload-Protocol"))); proto != "" {
+		cmd.Protocol = proto
+	} else if r.URL != nil {
+		if uploadType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("uploadType"))); uploadType != "" {
+			cmd.Protocol = uploadType
 		}
 	}
 
-	if offStr := strings.TrimSpace(r.Header.Get("X-Goog-Upload-Offset")); offStr != "" {
-		if n, err := strconv.ParseInt(offStr, 10, 64); err == nil && n >= 0 {
-			cmd.Offset = n
+	var cmdErr, offsetErr, lenErr error
+
+	cmdHeaders := r.Header.Values("X-Goog-Upload-Command")
+	for _, rawCmd := range cmdHeaders {
+		for _, part := range strings.Split(rawCmd, ",") {
+			token := strings.ToLower(strings.TrimSpace(part))
+			if token == "" {
+				continue
+			}
+			switch token {
+			case "start":
+				cmd.Start = true
+			case "upload":
+				cmd.Upload = true
+			case "finalize":
+				cmd.Finalize = true
+			case "query":
+				cmd.Query = true
+			case "cancel":
+				cmd.Cancel = true
+			default:
+				if cmdErr == nil {
+					cmdErr = fmt.Errorf("%w: unknown command %q", ErrInvalidCommand, token)
+				}
+			}
 		}
 	}
-	if lenStr := firstNonEmpty(
-		r.Header.Get("X-Goog-Upload-Header-Content-Length"),
-		r.Header.Get("X-Goog-Upload-Content-Length"),
-	); lenStr != "" {
-		if n, err := strconv.ParseInt(strings.TrimSpace(lenStr), 10, 64); err == nil && n >= 0 {
-			cmd.ContentLength = n
+
+	hasAction := cmd.Start || cmd.Upload || cmd.Finalize || cmd.Query || cmd.Cancel
+	if cmdErr == nil {
+		switch {
+		case len(cmdHeaders) > 0 && !hasAction:
+			cmdErr = fmt.Errorf("%w: empty X-Goog-Upload-Command header", ErrInvalidCommand)
+		case cmd.Query && (cmd.Start || cmd.Upload || cmd.Finalize || cmd.Cancel):
+			cmdErr = fmt.Errorf("%w: query cannot be combined with other commands", ErrInvalidCommand)
+		case cmd.Cancel && (cmd.Start || cmd.Upload || cmd.Finalize || cmd.Query):
+			cmdErr = fmt.Errorf("%w: cancel cannot be combined with other commands", ErrInvalidCommand)
+		case cmd.Start && cmd.Finalize && !cmd.Upload:
+			cmdErr = fmt.Errorf("%w: start and finalize require upload", ErrInvalidCommand)
 		}
+	}
+
+	if off, present, err := parseNonNegativeHeaderInt(r.Header.Values("X-Goog-Upload-Offset")); err != nil {
+		cmd.Offset = -1
+		offsetErr = fmt.Errorf("%w: %v", ErrInvalidOffset, err)
+	} else if present {
+		cmd.Offset = off
+	}
+
+	lenVals := append(
+		append([]string(nil), r.Header.Values("X-Goog-Upload-Header-Content-Length")...),
+		r.Header.Values("X-Goog-Upload-Content-Length")...,
+	)
+	if length, present, err := parseNonNegativeHeaderInt(lenVals); err != nil {
+		cmd.ContentLength = -1
+		lenErr = fmt.Errorf("%w: %v", ErrInvalidContentLength, err)
+	} else if present {
+		cmd.ContentLength = length
 	} else if r.ContentLength > 0 && !cmd.Start {
 		cmd.ContentLength = r.ContentLength
 	}
@@ -87,7 +154,46 @@ func ParseCommand(r *http.Request) Command {
 		r.Header.Get("X-Goog-Upload-Content-Type"),
 		r.Header.Get("Content-Type"),
 	))
-	return cmd
+
+	switch {
+	case cmdErr != nil:
+		return cmd, cmdErr
+	case offsetErr != nil:
+		return cmd, offsetErr
+	case lenErr != nil:
+		return cmd, lenErr
+	default:
+		return cmd, nil
+	}
+}
+
+func parseNonNegativeHeaderInt(values []string) (int64, bool, error) {
+	var (
+		parsed  int64
+		present bool
+	)
+	for _, raw := range values {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "-") {
+			return -1, true, fmt.Errorf("negative value %q", trimmed)
+		}
+		n, err := strconv.ParseInt(trimmed, 10, 64)
+		if err != nil {
+			return -1, true, fmt.Errorf("invalid integer %q: %w", trimmed, err)
+		}
+		if n < 0 {
+			return -1, true, fmt.Errorf("negative value %q", trimmed)
+		}
+		if present && n != parsed {
+			return -1, true, fmt.Errorf("conflicting values %d and %d", parsed, n)
+		}
+		parsed = n
+		present = true
+	}
+	return parsed, present, nil
 }
 
 // FileResource models the standard Google AI Studio File metadata JSON envelope.
