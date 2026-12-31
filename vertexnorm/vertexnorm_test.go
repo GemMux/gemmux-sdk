@@ -41,6 +41,258 @@ func TestBuildVertexURL(t *testing.T) {
 	if gotDecEU != wantDecEU {
 		t.Fatalf("got %q, want %q", gotDecEU, wantDecEU)
 	}
+
+	validCases := []struct {
+		name      string
+		projectID string
+		location  string
+		path      string
+		rawQuery  string
+		want      string
+	}{
+		{
+			name:      "empty location defaults to global",
+			projectID: "my-proj",
+			location:  "  ",
+			path:      "/v1beta/models",
+			rawQuery:  "",
+			want:      "https://aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/global/publishers/google/models",
+		},
+		{
+			name:      "exact v1 models routes under publishers/google/models",
+			projectID: "my-proj",
+			location:  "us-central1",
+			path:      "/v1/models",
+			rawQuery:  "pageSize=10",
+			want:      "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/us-central1/publishers/google/models?pageSize=10",
+		},
+		{
+			name:      "uppercase regional location normalized in host and path",
+			projectID: "my-proj",
+			location:  "  US-CENTRAL1 ",
+			path:      "/v1beta/models/gemini-2.5-pro:generateContent",
+			rawQuery:  "",
+			want:      "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent",
+		},
+		{
+			name:      "uppercase GLOBAL decisions routes to us rep host",
+			projectID: "my-proj",
+			location:  "GLOBAL",
+			path:      "/v1beta/decisions",
+			rawQuery:  "",
+			want:      "https://aiplatform.us.rep.googleapis.com/v1beta1/projects/my-proj/locations/us/decisions",
+		},
+		{
+			name:      "uppercase US decisions routes to us rep host",
+			projectID: "my-proj",
+			location:  "US",
+			path:      "/v1beta/decisions",
+			rawQuery:  "",
+			want:      "https://aiplatform.us.rep.googleapis.com/v1beta1/projects/my-proj/locations/us/decisions",
+		},
+		{
+			name:      "uppercase EU decisions routes to eu rep host",
+			projectID: "my-proj",
+			location:  "EU",
+			path:      "/v1beta/decisions",
+			rawQuery:  "",
+			want:      "https://aiplatform.eu.rep.googleapis.com/v1beta1/projects/my-proj/locations/eu/decisions",
+		},
+		{
+			name:      "regional decisions uses lowercase regional host",
+			projectID: "my-proj",
+			location:  "US-EAST4",
+			path:      "/v1beta/decisions",
+			rawQuery:  "",
+			want:      "https://us-east4-aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/us-east4/decisions",
+		},
+		{
+			name:      "legacy domain-scoped projectID supported",
+			projectID: "example.com:my-proj",
+			location:  "global",
+			path:      "/v1beta/models",
+			rawQuery:  "",
+			want:      "https://aiplatform.googleapis.com/v1beta1/projects/example.com:my-proj/locations/global/publishers/google/models",
+		},
+		{
+			name:      "openai exact path routes to endpoints/openapi",
+			projectID: "my-proj",
+			location:  "us-central1",
+			path:      "/v1beta/openai",
+			rawQuery:  "",
+			want:      "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/us-central1/endpoints/openapi",
+		},
+		{
+			name:      "openai chat completions routes to endpoints/openapi",
+			projectID: "my-proj",
+			location:  "us-central1",
+			path:      "/v1beta/openai/chat/completions",
+			rawQuery:  "key=drop-me",
+			want:      "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/us-central1/endpoints/openapi/chat/completions",
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := BuildVertexURL(tc.projectID, tc.location, tc.path, tc.rawQuery)
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name      string
+		projectID string
+		location  string
+		path      string
+		rawQuery  string
+	}{
+		{name: "empty projectID", projectID: "   ", location: "global", path: "/v1beta/models"},
+		{name: "dot projectID", projectID: ".", location: "global", path: "/v1beta/models"},
+		{name: "dotdot projectID", projectID: "..", location: "global", path: "/v1beta/models"},
+		{name: "slash in projectID", projectID: "my-proj/../other", location: "global", path: "/v1beta/models"},
+		{name: "backslash in projectID", projectID: `my-proj\other`, location: "global", path: "/v1beta/models"},
+		{name: "question mark in projectID", projectID: "my-proj?a=1", location: "global", path: "/v1beta/models"},
+		{name: "hash in projectID", projectID: "my-proj#frag", location: "global", path: "/v1beta/models"},
+		{name: "percent in projectID", projectID: "my-proj%2f..", location: "global", path: "/v1beta/models"},
+		{name: "at sign in projectID", projectID: "my-proj@evil.com", location: "global", path: "/v1beta/models"},
+		{name: "space in projectID", projectID: "my proj", location: "global", path: "/v1beta/models"},
+		{name: "control char in projectID", projectID: "my-proj\nid", location: "global", path: "/v1beta/models"},
+		{name: "host injection hash in location", projectID: "my-proj", location: "evil.com#", path: "/v1beta/models"},
+		{name: "host injection slash in location", projectID: "my-proj", location: "evil.com/path", path: "/v1beta/models"},
+		{name: "host injection query in location", projectID: "my-proj", location: "evil.com?x=1", path: "/v1beta/models"},
+		{name: "host injection userinfo in location", projectID: "my-proj", location: "user@evil.com", path: "/v1beta/models"},
+		{name: "dot in location", projectID: "my-proj", location: "us.central1", path: "/v1beta/models"},
+		{name: "leading hyphen in location", projectID: "my-proj", location: "-us-central1", path: "/v1beta/models"},
+		{name: "trailing hyphen in location", projectID: "my-proj", location: "us-central1-", path: "/v1beta/models"},
+		{name: "underscore in location", projectID: "my-proj", location: "us_central1", path: "/v1beta/models"},
+		{name: "space in location", projectID: "my-proj", location: "us central1", path: "/v1beta/models"},
+		{name: "embedded query in path", projectID: "my-proj", location: "global", path: "/v1beta/models?key=leaked"},
+		{name: "embedded fragment in path", projectID: "my-proj", location: "global", path: "/v1beta/models#frag"},
+		{name: "backslash in path", projectID: "my-proj", location: "global", path: `/v1beta/models\evil`},
+		{name: "control char in path", projectID: "my-proj", location: "global", path: "/v1beta/models\r\nX-Injected: 1"},
+		{name: "dotdot segment in path", projectID: "my-proj", location: "global", path: "/v1beta/models/../../other"},
+		{name: "encoded dotdot segment in path", projectID: "my-proj", location: "global", path: "/v1beta/models/%2e%2e/other"},
+		{name: "malformed percent encoding in rawQuery", projectID: "my-proj", location: "global", path: "/v1beta/models", rawQuery: "alt=%ZZ"},
+		{name: "semicolon separator in rawQuery", projectID: "my-proj", location: "global", path: "/v1beta/models", rawQuery: "a=1;b=2"},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			got, err := BuildVertexURL(tc.projectID, tc.location, tc.path, tc.rawQuery)
+			if err == nil {
+				t.Fatalf("expected error for %s, got url %q", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestBuildVertexExpressURL(t *testing.T) {
+	validCases := []struct {
+		name     string
+		path     string
+		rawQuery string
+		apiKey   string
+		want     string
+	}{
+		{
+			name:     "models list with query and apiKey",
+			path:     "/v1beta/models",
+			rawQuery: "pageSize=1",
+			apiKey:   "express-key",
+			want:     "https://aiplatform.googleapis.com/v1/publishers/google/models?key=express-key&pageSize=1",
+		},
+		{
+			name:     "model generateContent with v1 prefix",
+			path:     "/v1/models/gemini-2.5-pro:generateContent",
+			rawQuery: "",
+			apiKey:   "express-key",
+			want:     "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-pro:generateContent?key=express-key",
+		},
+		{
+			name:     "openai exact path routes to v1beta1 endpoints/openapi",
+			path:     "/v1beta/openai",
+			rawQuery: "",
+			apiKey:   "express-key",
+			want:     "https://aiplatform.googleapis.com/v1beta1/endpoints/openapi?key=express-key",
+		},
+		{
+			name:     "openai chat completions routes to v1beta1 endpoints/openapi",
+			path:     "/v1beta/openai/chat/completions",
+			rawQuery: "alt=sse&key=incoming-key",
+			apiKey:   "express-key",
+			want:     "https://aiplatform.googleapis.com/v1beta1/endpoints/openapi/chat/completions?alt=sse&key=express-key",
+		},
+		{
+			name:     "interactions routes to v1beta1",
+			path:     "/v1beta/interactions",
+			rawQuery: "",
+			apiKey:   "express-key",
+			want:     "https://aiplatform.googleapis.com/v1beta1/interactions?key=express-key",
+		},
+		{
+			name:     "decisions routes to v1beta1",
+			path:     "/v1beta/decisions",
+			rawQuery: "",
+			apiKey:   "express-key",
+			want:     "https://aiplatform.googleapis.com/v1beta1/decisions?key=express-key",
+		},
+		{
+			name:     "empty apiKey strips incoming key query param while keeping other params",
+			path:     "/v1beta/models",
+			rawQuery: "key=leaked-key&pageSize=5",
+			apiKey:   "",
+			want:     "https://aiplatform.googleapis.com/v1/publishers/google/models?pageSize=5",
+		},
+		{
+			name:     "empty apiKey strips sole incoming key query param cleanly",
+			path:     "/v1beta/models",
+			rawQuery: "key=leaked-key",
+			apiKey:   "",
+			want:     "https://aiplatform.googleapis.com/v1/publishers/google/models",
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := BuildVertexExpressURL(tc.path, tc.rawQuery, tc.apiKey)
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name     string
+		path     string
+		rawQuery string
+		apiKey   string
+	}{
+		{name: "embedded query in path", path: "/v1beta/models?key=leaked", apiKey: "k"},
+		{name: "embedded fragment in path", path: "/v1beta/models#frag", apiKey: "k"},
+		{name: "backslash in path", path: `/v1beta/openai\chat`, apiKey: "k"},
+		{name: "control char in path", path: "/v1beta/models\nfoo", apiKey: "k"},
+		{name: "dotdot segment in path", path: "/v1beta/openai/../models", apiKey: "k"},
+		{name: "encoded dotdot segment in path", path: "/v1beta/openai/%2e%2e/models", apiKey: "k"},
+		{name: "malformed percent encoding in rawQuery", path: "/v1beta/models", rawQuery: "pageSize=%ZZ", apiKey: "k"},
+		{name: "semicolon separator in rawQuery", path: "/v1beta/models", rawQuery: "a=1;b=2", apiKey: "k"},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			got, err := BuildVertexExpressURL(tc.path, tc.rawQuery, tc.apiKey)
+			if err == nil {
+				t.Fatalf("expected error for %s, got url %q", tc.name, got)
+			}
+		})
+	}
 }
 
 func TestRegionForModel(t *testing.T) {
@@ -85,6 +337,391 @@ func TestReplaceTopLevelStringFieldPreservesByteOrder(t *testing.T) {
 	same, changed2, err := ReplaceTopLevelStringField(out, "model", "gemini-4-neon")
 	if err != nil || changed2 || string(same) != want {
 		t.Fatalf("expected no-op on identical value")
+	}
+}
+
+func TestExtractTopLevelStringField(t *testing.T) {
+	cases := []struct {
+		name   string
+		raw    string
+		field  string
+		want   string
+		wantOK bool
+	}{
+		{
+			name:   "single key",
+			raw:    `{"model":"gemini-4-neon"}`,
+			field:  "model",
+			want:   "gemini-4-neon",
+			wantOK: true,
+		},
+		{
+			name:   "duplicate keys last key wins",
+			raw:    `{"model":"allowed-model","input":"hi","model":"restricted-model"}`,
+			field:  "model",
+			want:   "restricted-model",
+			wantOK: true,
+		},
+		{
+			name:   "three duplicate keys last key wins",
+			raw:    `{"model":"first","model":"second","model":"third"}`,
+			field:  "model",
+			want:   "third",
+			wantOK: true,
+		},
+		{
+			name:   "unicode escaped duplicate key last wins",
+			raw:    `{"model":"allowed","m\u006fdel":"restricted"}`,
+			field:  "model",
+			want:   "restricted",
+			wantOK: true,
+		},
+		{
+			name:   "unicode escaped key first then plain key last wins",
+			raw:    `{"m\u006fdel":"first","model":"second"}`,
+			field:  "model",
+			want:   "second",
+			wantOK: true,
+		},
+		{
+			name:   "escaped string value decoded",
+			raw:    `{"model":"gemini-\"4\"-\u006eeon"}`,
+			field:  "model",
+			want:   `gemini-"4"-neon`,
+			wantOK: true,
+		},
+		{
+			name:   "mixed type string then number treated as non-string",
+			raw:    `{"model":"allowed","model":123}`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "mixed type string then null treated as non-string",
+			raw:    `{"model":"allowed","model":null}`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "mixed type number then string returns string",
+			raw:    `{"model":123,"model":"gemini-4-neon"}`,
+			field:  "model",
+			want:   "gemini-4-neon",
+			wantOK: true,
+		},
+		{
+			name:   "nested key ignored when top-level present before",
+			raw:    `{"model":"outer","nested":{"model":"inner"}}`,
+			field:  "model",
+			want:   "outer",
+			wantOK: true,
+		},
+		{
+			name:   "nested key ignored when top-level present after",
+			raw:    `{"nested":{"model":"inner"},"model":"outer"}`,
+			field:  "model",
+			want:   "outer",
+			wantOK: true,
+		},
+		{
+			name:   "nested key only not matched",
+			raw:    `{"nested":{"model":"inner"},"arr":[{"model":"elem"}]}`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "empty object",
+			raw:    `{}`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "non-object JSON array",
+			raw:    `["model","gemini-4-neon"]`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "truncated JSON after earlier matching key fails",
+			raw:    `{"model":"allowed","other":`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "missing closing brace after earlier matching key fails",
+			raw:    `{"model":"allowed"`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "trailing comma after matching key fails",
+			raw:    `{"model":"allowed",}`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "missing comma between keys fails",
+			raw:    `{"model":"allowed" "model":"evil"}`,
+			field:  "model",
+			want:   "",
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ExtractTopLevelStringField([]byte(tc.raw), tc.field)
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("ExtractTopLevelStringField(%s, %q) = (%q, %v), want (%q, %v)", tc.raw, tc.field, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestExtractTopLevelBoolField(t *testing.T) {
+	cases := []struct {
+		name   string
+		raw    string
+		field  string
+		want   bool
+		wantOK bool
+	}{
+		{
+			name:   "single true",
+			raw:    `{"stream":true}`,
+			field:  "stream",
+			want:   true,
+			wantOK: true,
+		},
+		{
+			name:   "single false",
+			raw:    `{"stream":false}`,
+			field:  "stream",
+			want:   false,
+			wantOK: true,
+		},
+		{
+			name:   "duplicate false then true last wins",
+			raw:    `{"stream":false,"stream":true}`,
+			field:  "stream",
+			want:   true,
+			wantOK: true,
+		},
+		{
+			name:   "duplicate true then false last wins",
+			raw:    `{"stream":true,"stream":false}`,
+			field:  "stream",
+			want:   false,
+			wantOK: true,
+		},
+		{
+			name:   "unicode escaped duplicate bool key last wins",
+			raw:    `{"stream":false,"st\u0072eam":true}`,
+			field:  "stream",
+			want:   true,
+			wantOK: true,
+		},
+		{
+			name:   "mixed type bool then string treated as non-bool",
+			raw:    `{"stream":true,"stream":"true"}`,
+			field:  "stream",
+			want:   false,
+			wantOK: false,
+		},
+		{
+			name:   "mixed type bool then number treated as non-bool",
+			raw:    `{"stream":true,"stream":1}`,
+			field:  "stream",
+			want:   false,
+			wantOK: false,
+		},
+		{
+			name:   "mixed type string then bool returns bool",
+			raw:    `{"stream":"false","stream":true}`,
+			field:  "stream",
+			want:   true,
+			wantOK: true,
+		},
+		{
+			name:   "nested bool key ignored",
+			raw:    `{"stream":false,"nested":{"stream":true}}`,
+			field:  "stream",
+			want:   false,
+			wantOK: true,
+		},
+		{
+			name:   "nested bool key only not matched",
+			raw:    `{"nested":{"stream":true}}`,
+			field:  "stream",
+			want:   false,
+			wantOK: false,
+		},
+		{
+			name:   "truncated JSON after matching bool key fails",
+			raw:    `{"stream":true,"other":`,
+			field:  "stream",
+			want:   false,
+			wantOK: false,
+		},
+		{
+			name:   "malformed JSON after matching bool key fails",
+			raw:    `{"stream":true,}`,
+			field:  "stream",
+			want:   false,
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ExtractTopLevelBoolField([]byte(tc.raw), tc.field)
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("ExtractTopLevelBoolField(%s, %q) = (%v, %v), want (%v, %v)", tc.raw, tc.field, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestReplaceTopLevelStringFieldDuplicatesAndEdgeCases(t *testing.T) {
+	cases := []struct {
+		name        string
+		raw         string
+		field       string
+		newValue    string
+		wantOut     string
+		wantChanged bool
+		wantErr     bool
+	}{
+		{
+			name:        "rewrites all duplicate string spans preserving formatting and nested keys",
+			raw:         "{\n  \"model\": \"alias-1\",\n  \"nested\": { \"model\": \"keep-nested\" },\n  \"model\": \"alias-2\"\n}",
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     "{\n  \"model\": \"gemini-4-neon\",\n  \"nested\": { \"model\": \"keep-nested\" },\n  \"model\": \"gemini-4-neon\"\n}",
+			wantChanged: true,
+		},
+		{
+			name:        "rewrites unicode escaped duplicate key paired with plain key",
+			raw:         `{"model":"allowed","m\u006fdel":"restricted"}`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model":"gemini-4-neon","m\u006fdel":"gemini-4-neon"}`,
+			wantChanged: true,
+		},
+		{
+			name:        "no-op when all duplicate spans already equal newValue",
+			raw:         `{"model": "gemini-4-neon", "m\u006fdel": "gemini-4-neon"}`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model": "gemini-4-neon", "m\u006fdel": "gemini-4-neon"}`,
+			wantChanged: false,
+		},
+		{
+			name:        "rewrites earlier mismatch even when last span equals newValue",
+			raw:         `{"model":"other","model":"gemini-4-neon"}`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model":"gemini-4-neon","model":"gemini-4-neon"}`,
+			wantChanged: true,
+		},
+		{
+			name:        "mixed type non-string then string rewrites all spans",
+			raw:         `{"model":123,"model":"gemini-4-neon"}`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model":"gemini-4-neon","model":"gemini-4-neon"}`,
+			wantChanged: true,
+		},
+		{
+			name:        "mixed type string then number returns unchanged",
+			raw:         `{"model":"allowed","model":123}`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model":"allowed","model":123}`,
+			wantChanged: false,
+		},
+		{
+			name:        "missing field returns unchanged",
+			raw:         `{"nested":{"model":"inner"}}`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"nested":{"model":"inner"}}`,
+			wantChanged: false,
+		},
+		{
+			name:        "non-object JSON returns unchanged",
+			raw:         `["model","a"]`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `["model","a"]`,
+			wantChanged: false,
+		},
+		{
+			name:        "truncated JSON after matching key returns error",
+			raw:         `{"model":"allowed","other":`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model":"allowed","other":`,
+			wantChanged: false,
+			wantErr:     true,
+		},
+		{
+			name:        "missing closing brace after matching key returns error",
+			raw:         `{"model":"allowed"`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model":"allowed"`,
+			wantChanged: false,
+			wantErr:     true,
+		},
+		{
+			name:        "missing value after colon returns error",
+			raw:         `{"model":"allowed","other":}`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model":"allowed","other":}`,
+			wantChanged: false,
+			wantErr:     true,
+		},
+		{
+			name:        "invalid escape in string value returns error",
+			raw:         `{"model":"bad\q","model":"good"}`,
+			field:       "model",
+			newValue:    "gemini-4-neon",
+			wantOut:     `{"model":"bad\q","model":"good"}`,
+			wantChanged: false,
+			wantErr:     true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(tc.raw)
+			out, changed, err := ReplaceTopLevelStringField(raw, tc.field, tc.newValue)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got out=%q changed=%v", out, changed)
+				}
+				if changed || string(out) != tc.wantOut {
+					t.Fatalf("on error expected unchanged raw, got out=%q changed=%v", out, changed)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if changed != tc.wantChanged || string(out) != tc.wantOut {
+				t.Fatalf("got (%q, %v), want (%q, %v)", out, changed, tc.wantOut, tc.wantChanged)
+			}
+		})
 	}
 }
 

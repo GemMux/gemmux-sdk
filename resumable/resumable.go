@@ -21,8 +21,12 @@ var (
 	ErrUnsupportedMIME = errors.New("unsupported MIME type for Gemini Files API")
 	// ErrMIMESpoofing is returned when the first-chunk magic bytes contradict the declared MIME category or indicate an executable/archive.
 	ErrMIMESpoofing = errors.New("file magic bytes indicate blocked binary or MIME mismatch")
-	// ErrInvalidOffset is returned when X-Goog-Upload-Offset does not match current received bytes.
+	// ErrInvalidOffset is returned when X-Goog-Upload-Offset does not match current received bytes or is invalid.
 	ErrInvalidOffset = errors.New("resumable upload offset mismatch")
+	// ErrInvalidCommand is returned when X-Goog-Upload-Command is unknown, conflicting, or the request is nil.
+	ErrInvalidCommand = errors.New("invalid resumable upload command")
+	// ErrInvalidContentLength is returned when X-Goog-Upload-Header-Content-Length or X-Goog-Upload-Content-Length is invalid or conflicting.
+	ErrInvalidContentLength = errors.New("invalid resumable upload content length")
 )
 
 // Command represents parsed X-Goog-Upload-Command actions.
@@ -39,45 +43,108 @@ type Command struct {
 }
 
 // ParseCommand inspects Google upload headers on an incoming HTTP request.
+// For backward compatibility it does not return an error; malformed, negative,
+// overflowing, or conflicting Offset or ContentLength headers are reported as -1.
 func ParseCommand(r *http.Request) Command {
+	cmd, _ := parseCommand(r)
+	return cmd
+}
+
+// ParseCommandStrict inspects Google upload headers on an incoming HTTP request
+// and validates the command tokens, command combinations, offset, and content length.
+func ParseCommandStrict(r *http.Request) (Command, error) {
+	return parseCommand(r)
+}
+
+// ValidateOffset verifies that c.Offset and expected are non-negative and equal.
+// It returns a wrapped ErrInvalidOffset on mismatch or negative values.
+func (c Command) ValidateOffset(expected int64) error {
+	if expected < 0 {
+		return fmt.Errorf("%w: expected offset %d must be non-negative", ErrInvalidOffset, expected)
+	}
+	if c.Offset < 0 {
+		return fmt.Errorf("%w: offset %d must be non-negative", ErrInvalidOffset, c.Offset)
+	}
+	if c.Offset != expected {
+		return fmt.Errorf("%w: got %d, expected %d", ErrInvalidOffset, c.Offset, expected)
+	}
+	return nil
+}
+
+func parseCommand(r *http.Request) (Command, error) {
 	cmd := Command{
-		Protocol: strings.ToLower(strings.TrimSpace(r.Header.Get("X-Goog-Upload-Protocol"))),
+		Protocol: "raw",
 	}
-	if cmd.Protocol == "" {
-		cmd.Protocol = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("uploadType")))
-	}
-	if cmd.Protocol == "" {
-		cmd.Protocol = "raw"
+	if r == nil {
+		return cmd, fmt.Errorf("%w: nil request", ErrInvalidCommand)
 	}
 
-	rawCmd := strings.ToLower(r.Header.Get("X-Goog-Upload-Command"))
-	for _, part := range strings.Split(rawCmd, ",") {
-		switch strings.TrimSpace(part) {
-		case "start":
-			cmd.Start = true
-		case "upload":
-			cmd.Upload = true
-		case "finalize":
-			cmd.Finalize = true
-		case "query":
-			cmd.Query = true
-		case "cancel":
-			cmd.Cancel = true
+	if proto := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Goog-Upload-Protocol"))); proto != "" {
+		cmd.Protocol = proto
+	} else if r.URL != nil {
+		if uploadType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("uploadType"))); uploadType != "" {
+			cmd.Protocol = uploadType
 		}
 	}
 
-	if offStr := strings.TrimSpace(r.Header.Get("X-Goog-Upload-Offset")); offStr != "" {
-		if n, err := strconv.ParseInt(offStr, 10, 64); err == nil && n >= 0 {
-			cmd.Offset = n
+	var cmdErr, offsetErr, lenErr error
+
+	cmdHeaders := r.Header.Values("X-Goog-Upload-Command")
+	for _, rawCmd := range cmdHeaders {
+		for _, part := range strings.Split(rawCmd, ",") {
+			token := strings.ToLower(strings.TrimSpace(part))
+			if token == "" {
+				continue
+			}
+			switch token {
+			case "start":
+				cmd.Start = true
+			case "upload":
+				cmd.Upload = true
+			case "finalize":
+				cmd.Finalize = true
+			case "query":
+				cmd.Query = true
+			case "cancel":
+				cmd.Cancel = true
+			default:
+				if cmdErr == nil {
+					cmdErr = fmt.Errorf("%w: unknown command %q", ErrInvalidCommand, token)
+				}
+			}
 		}
 	}
-	if lenStr := firstNonEmpty(
-		r.Header.Get("X-Goog-Upload-Header-Content-Length"),
-		r.Header.Get("X-Goog-Upload-Content-Length"),
-	); lenStr != "" {
-		if n, err := strconv.ParseInt(strings.TrimSpace(lenStr), 10, 64); err == nil && n >= 0 {
-			cmd.ContentLength = n
+
+	hasAction := cmd.Start || cmd.Upload || cmd.Finalize || cmd.Query || cmd.Cancel
+	if cmdErr == nil {
+		switch {
+		case len(cmdHeaders) > 0 && !hasAction:
+			cmdErr = fmt.Errorf("%w: empty X-Goog-Upload-Command header", ErrInvalidCommand)
+		case cmd.Query && (cmd.Start || cmd.Upload || cmd.Finalize || cmd.Cancel):
+			cmdErr = fmt.Errorf("%w: query cannot be combined with other commands", ErrInvalidCommand)
+		case cmd.Cancel && (cmd.Start || cmd.Upload || cmd.Finalize || cmd.Query):
+			cmdErr = fmt.Errorf("%w: cancel cannot be combined with other commands", ErrInvalidCommand)
+		case cmd.Start && cmd.Finalize && !cmd.Upload:
+			cmdErr = fmt.Errorf("%w: start and finalize require upload", ErrInvalidCommand)
 		}
+	}
+
+	if off, present, err := parseNonNegativeHeaderInt(r.Header.Values("X-Goog-Upload-Offset")); err != nil {
+		cmd.Offset = -1
+		offsetErr = fmt.Errorf("%w: %v", ErrInvalidOffset, err)
+	} else if present {
+		cmd.Offset = off
+	}
+
+	lenVals := append(
+		append([]string(nil), r.Header.Values("X-Goog-Upload-Header-Content-Length")...),
+		r.Header.Values("X-Goog-Upload-Content-Length")...,
+	)
+	if length, present, err := parseNonNegativeHeaderInt(lenVals); err != nil {
+		cmd.ContentLength = -1
+		lenErr = fmt.Errorf("%w: %v", ErrInvalidContentLength, err)
+	} else if present {
+		cmd.ContentLength = length
 	} else if r.ContentLength > 0 && !cmd.Start {
 		cmd.ContentLength = r.ContentLength
 	}
@@ -87,7 +154,46 @@ func ParseCommand(r *http.Request) Command {
 		r.Header.Get("X-Goog-Upload-Content-Type"),
 		r.Header.Get("Content-Type"),
 	))
-	return cmd
+
+	switch {
+	case cmdErr != nil:
+		return cmd, cmdErr
+	case offsetErr != nil:
+		return cmd, offsetErr
+	case lenErr != nil:
+		return cmd, lenErr
+	default:
+		return cmd, nil
+	}
+}
+
+func parseNonNegativeHeaderInt(values []string) (int64, bool, error) {
+	var (
+		parsed  int64
+		present bool
+	)
+	for _, raw := range values {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "-") {
+			return -1, true, fmt.Errorf("negative value %q", trimmed)
+		}
+		n, err := strconv.ParseInt(trimmed, 10, 64)
+		if err != nil {
+			return -1, true, fmt.Errorf("invalid integer %q: %w", trimmed, err)
+		}
+		if n < 0 {
+			return -1, true, fmt.Errorf("negative value %q", trimmed)
+		}
+		if present && n != parsed {
+			return -1, true, fmt.Errorf("conflicting values %d and %d", parsed, n)
+		}
+		parsed = n
+		present = true
+	}
+	return parsed, present, nil
 }
 
 // FileResource models the standard Google AI Studio File metadata JSON envelope.
@@ -157,6 +263,10 @@ func WriteProgressResponse(w http.ResponseWriter, received int64, status string)
 //  2. Verify the detected format belongs to Gemini's officially supported MIME allowlist;
 //  3. Reject cross-category spoofing (e.g. declared image/png containing PDF or binary garbage).
 func ValidateMagicAndMIME(declaredMIME string, firstChunk []byte) (string, error) {
+	if len(firstChunk) == 0 {
+		return "", fmt.Errorf("%w: empty payload cannot be validated", ErrMIMESpoofing)
+	}
+
 	decl := normalizeMIME(declaredMIME)
 
 	if len(firstChunk) > 4096 {
@@ -207,10 +317,7 @@ func ValidateMagicAndMIME(declaredMIME string, firstChunk []byte) (string, error
 	}
 
 	// 6. Media/PDF declared without matching magic header -> reject spoofing!
-	if len(firstChunk) > 0 {
-		return "", fmt.Errorf("%w: declared %s failed magic-byte verification", ErrMIMESpoofing, decl)
-	}
-	return decl, nil
+	return "", fmt.Errorf("%w: declared %s failed magic-byte verification", ErrMIMESpoofing, decl)
 }
 
 // IsAllowedGeminiMIME reports whether a normalized MIME type is permitted by Gemini Files API.
@@ -243,8 +350,9 @@ func IsAllowedGeminiMIME(mime string) bool {
 		return false
 	}
 	if strings.HasPrefix(m, "text/") {
-		// Disallow active HTML/SVG script vectors unless explicitly plain/markdown/code/csv.
-		if m == "text/html" {
+		// Disallow active HTML/SVG/script vectors unless explicitly plain/markdown/code/csv.
+		switch m {
+		case "text/html", "text/svg+xml", "text/javascript", "text/ecmascript", "text/xhtml+xml":
 			return false
 		}
 		return true
@@ -280,15 +388,20 @@ func isBlockedBinarySignature(b []byte) bool {
 		if bytes.HasPrefix(b, []byte("Rar!")) ||
 			bytes.HasPrefix(b, []byte{0x37, 0x7a, 0xbc, 0xaf}) ||
 			(b[0] == 0x1f && b[1] == 0x8b) ||
+			(b[0] == 'B' && b[1] == 'Z' && b[2] == 'h' && b[3] >= '1' && b[3] <= '9') ||
 			bytes.HasPrefix(b, []byte{0xfd, '7', 'z', 'X', 'Z', 0x00}) {
 			return true
 		}
 	}
-	// HTML / script smuggling
-	trimmed := bytes.ToLower(bytes.TrimSpace(b))
+	// HTML / SVG / script smuggling (strip optional leading UTF-8 BOM before trimming whitespace)
+	trimmed := bytes.TrimPrefix(b, []byte{0xef, 0xbb, 0xbf})
+	trimmed = bytes.ToLower(bytes.TrimSpace(trimmed))
 	if bytes.HasPrefix(trimmed, []byte("<!doctype html")) ||
 		bytes.HasPrefix(trimmed, []byte("<html")) ||
-		bytes.HasPrefix(trimmed, []byte("<script")) {
+		bytes.HasPrefix(trimmed, []byte("<script")) ||
+		bytes.HasPrefix(trimmed, []byte("<svg")) ||
+		bytes.HasPrefix(trimmed, []byte("<!doctype svg")) ||
+		(bytes.HasPrefix(trimmed, []byte("<?xml")) && (bytes.Contains(trimmed, []byte("<svg")) || bytes.Contains(trimmed, []byte("<!doctype svg")))) {
 		return true
 	}
 	return false
@@ -381,17 +494,74 @@ func isTextCategory(mime string) bool {
 
 func isSafePlainText(b []byte) bool {
 	if len(b) == 0 {
-		return true
+		return false
 	}
 	if bytes.IndexByte(b, 0) >= 0 {
 		return false
 	}
-	// Strip potentially truncated final UTF-8 rune on 4KB boundary.
-	sample := b
-	for i := 0; i < 4 && len(sample) > 0 && !utf8.Valid(sample); i++ {
-		sample = sample[:len(sample)-1]
+	if utf8.Valid(b) {
+		return true
 	}
-	return utf8.Valid(sample)
+	// Strip a single potentially truncated final UTF-8 rune only on the 4KB read boundary.
+	if len(b) != 4096 {
+		return false
+	}
+	for trim := 1; trim <= 3; trim++ {
+		prefix := b[:len(b)-trim]
+		suffix := b[len(b)-trim:]
+		if len(prefix) > 0 && isValidIncompleteUTF8(suffix) && utf8.Valid(prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidIncompleteUTF8(suffix []byte) bool {
+	n := len(suffix)
+	if n < 1 || n > 3 {
+		return false
+	}
+	lead := suffix[0]
+	var expectedLen int
+	switch {
+	case lead >= 0xC2 && lead <= 0xDF:
+		expectedLen = 2
+	case lead >= 0xE0 && lead <= 0xEF:
+		expectedLen = 3
+	case lead >= 0xF0 && lead <= 0xF4:
+		expectedLen = 4
+	default:
+		return false
+	}
+	if n >= expectedLen {
+		return false
+	}
+	for _, c := range suffix[1:] {
+		if c < 0x80 || c > 0xBF {
+			return false
+		}
+	}
+	if n >= 2 {
+		switch lead {
+		case 0xE0:
+			if suffix[1] < 0xA0 {
+				return false
+			}
+		case 0xED:
+			if suffix[1] > 0x9F {
+				return false
+			}
+		case 0xF0:
+			if suffix[1] < 0x90 {
+				return false
+			}
+		case 0xF4:
+			if suffix[1] > 0x8F {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func normalizeMIME(m string) string {

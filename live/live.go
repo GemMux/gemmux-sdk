@@ -149,27 +149,41 @@ func RewriteFirstFrameModel(mode Mode, frame []byte, backendFamily, projectID, l
 
 // BuildUpstreamWSURL computes the upstream WebSocket URL and auth headers for AI Studio or Vertex AI.
 func BuildUpstreamWSURL(mode Mode, backendFamily, aiStudioBaseURL, projectID, location, apiKey, bearerToken, authToken, rawQuery string) (string, http.Header, error) {
+	switch mode {
+	case ModeLiveInteractions, ModeBidiLegacy:
+	default:
+		return "", nil, fmt.Errorf("live: unsupported mode %q", mode)
+	}
+
 	headers := make(http.Header)
 	q, _ := url.ParseQuery(rawQuery)
 	if q == nil {
 		q = url.Values{}
 	}
 	q.Del("key")
+	q.Del("auth_token")
 
 	if strings.EqualFold(backendFamily, "vertex") {
-		loc := location
+		loc := strings.TrimSpace(location)
 		if loc == "" {
 			loc = "global"
 		}
+		if loc != "global" && !isValidVertexLocation(loc) {
+			return "", nil, fmt.Errorf("live: invalid vertex location %q", location)
+		}
 		host := "wss://aiplatform.googleapis.com"
-		if !strings.EqualFold(loc, "global") {
+		if loc != "global" {
 			host = fmt.Sprintf("wss://%s-aiplatform.googleapis.com", loc)
 		}
 		var path string
 		if mode == ModeLiveInteractions {
-			path = fmt.Sprintf("/v1beta1/projects/%s/locations/%s/interactions/live", url.PathEscape(projectID), url.PathEscape(loc))
+			proj := strings.TrimSpace(projectID)
+			if proj == "" {
+				return "", nil, fmt.Errorf("live: vertex project_id is required for %s", mode)
+			}
+			path = fmt.Sprintf("/v1beta1/projects/%s/locations/%s/interactions/live", url.PathEscape(proj), url.PathEscape(loc))
 		} else {
-			path = fmt.Sprintf("/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent")
+			path = "/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent"
 		}
 		if bearerToken != "" {
 			headers.Set("Authorization", "Bearer "+bearerToken)
@@ -185,16 +199,25 @@ func BuildUpstreamWSURL(mode Mode, backendFamily, aiStudioBaseURL, projectID, lo
 		return host + path, headers, nil
 	}
 
-	// Google AI Studio (supports custom base_url http/https -> ws/wss)
-	base := strings.TrimRight(aiStudioBaseURL, "/")
+	// Google AI Studio (supports custom base_url http/https/ws/wss -> ws/wss)
+	base := strings.TrimSpace(aiStudioBaseURL)
 	if base == "" {
 		base = "https://generativelanguage.googleapis.com"
 	}
-	switch {
-	case strings.HasPrefix(base, "https://"):
-		base = "wss://" + strings.TrimPrefix(base, "https://")
-	case strings.HasPrefix(base, "http://"):
-		base = "ws://" + strings.TrimPrefix(base, "http://")
+	u, err := url.Parse(base)
+	if err != nil {
+		return "", nil, fmt.Errorf("live: invalid aiStudioBaseURL %q: %w", aiStudioBaseURL, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "ws":
+		u.Scheme = "ws"
+	case "https", "wss":
+		u.Scheme = "wss"
+	default:
+		return "", nil, fmt.Errorf("live: unsupported aiStudioBaseURL scheme %q", u.Scheme)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", nil, fmt.Errorf("live: aiStudioBaseURL missing host %q", aiStudioBaseURL)
 	}
 
 	var path string
@@ -209,56 +232,85 @@ func BuildUpstreamWSURL(mode Mode, backendFamily, aiStudioBaseURL, projectID, lo
 	} else if apiKey != "" {
 		headers.Set("x-goog-api-key", apiKey)
 	}
-	if enc := q.Encode(); enc != "" {
-		return base + path + "?" + enc, headers, nil
+	u.Path = strings.TrimRight(u.Path, "/") + path
+	u.RawPath = ""
+	u.RawQuery = q.Encode()
+	u.Fragment = ""
+	return u.String(), headers, nil
+}
+
+// isValidVertexLocation reports whether loc is a valid lowercase DNS label
+// (a-z, 0-9, and internal hyphens only, 1..63 characters) so host injection cannot occur.
+func isValidVertexLocation(loc string) bool {
+	if len(loc) == 0 || len(loc) > 63 {
+		return false
 	}
-	return base + path, headers, nil
+	if loc[0] == '-' || loc[len(loc)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(loc); i++ {
+		c := loc[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+type serverFrameUsage struct {
+	TotalInputTokens   int64   `json:"total_input_tokens"`
+	TotalCachedTokens  int64   `json:"total_cached_tokens"`
+	TotalOutputTokens  int64   `json:"total_output_tokens"`
+	TotalThoughtTokens int64   `json:"total_thought_tokens"`
+	AudioSeconds       float64 `json:"audio_seconds"`
+	VideoSeconds       float64 `json:"video_seconds"`
+	StandbySeconds     float64 `json:"standby_seconds"`
+}
+
+func (u serverFrameUsage) hasTokens() bool {
+	return u.TotalInputTokens > 0 ||
+		u.TotalCachedTokens > 0 ||
+		u.TotalOutputTokens > 0 ||
+		u.TotalThoughtTokens > 0
 }
 
 // TapServerFrame extracts non-destructive usage, status, and duration telemetry from server JSON frames.
 func TapServerFrame(frame []byte) FrameTelemetry {
 	var t FrameTelemetry
-	if len(frame) == 0 || frame[0] != '{' {
+	trimmed := bytes.TrimSpace(frame)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return t
 	}
 	// Quick skip for pure audio output frames lacking usage/status metadata.
-	if !bytes.Contains(frame, []byte("usage")) &&
-		!bytes.Contains(frame, []byte("interaction")) &&
-		!bytes.Contains(frame, []byte("status")) {
+	if !bytes.Contains(trimmed, []byte("usage")) &&
+		!bytes.Contains(trimmed, []byte("interaction")) &&
+		!bytes.Contains(trimmed, []byte("status")) &&
+		!bytes.Contains(trimmed, []byte("session_duration_seconds")) {
 		return t
 	}
 
 	var parsed struct {
 		Type          string `json:"type"`
+		Status        string `json:"status"`
 		InteractionID string `json:"interaction_id"`
 		Interaction   struct {
-			ID     string `json:"id"`
-			Status string `json:"status"`
-			Usage  struct {
-				TotalInputTokens   int64 `json:"total_input_tokens"`
-				TotalCachedTokens  int64 `json:"total_cached_tokens"`
-				TotalOutputTokens  int64 `json:"total_output_tokens"`
-				TotalThoughtTokens int64 `json:"total_thought_tokens"`
-			} `json:"usage"`
+			ID     string           `json:"id"`
+			Status string           `json:"status"`
+			Usage  serverFrameUsage `json:"usage"`
 		} `json:"interaction"`
 		UsageMetadata struct {
 			PromptTokenCount        int64 `json:"promptTokenCount"`
 			CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
 			CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+			ResponseTokenCount      int64 `json:"responseTokenCount"`
 			ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
 		} `json:"usageMetadata"`
-		Usage struct {
-			TotalInputTokens   int64   `json:"total_input_tokens"`
-			TotalCachedTokens  int64   `json:"total_cached_tokens"`
-			TotalOutputTokens  int64   `json:"total_output_tokens"`
-			TotalThoughtTokens int64   `json:"total_thought_tokens"`
-			AudioSeconds       float64 `json:"audio_seconds"`
-			VideoSeconds       float64 `json:"video_seconds"`
-			StandbySeconds     float64 `json:"standby_seconds"`
-		} `json:"usage"`
-		SessionDurationSeconds float64 `json:"session_duration_seconds"`
+		Usage                  serverFrameUsage `json:"usage"`
+		SessionDurationSeconds float64          `json:"session_duration_seconds"`
 	}
-	if json.Unmarshal(frame, &parsed) != nil {
+	if json.Unmarshal(trimmed, &parsed) != nil {
 		return t
 	}
 
@@ -266,19 +318,29 @@ func TapServerFrame(frame []byte) FrameTelemetry {
 	if t.InteractionID == "" {
 		t.InteractionID = parsed.Interaction.ID
 	}
-	t.Status = parsed.Interaction.Status
+	t.Status = parsed.Status
+	if t.Status == "" {
+		t.Status = parsed.Interaction.Status
+	}
 
-	if parsed.UsageMetadata.PromptTokenCount > 0 || parsed.UsageMetadata.CandidatesTokenCount > 0 || parsed.UsageMetadata.ThoughtsTokenCount > 0 {
+	if parsed.UsageMetadata.PromptTokenCount > 0 ||
+		parsed.UsageMetadata.CachedContentTokenCount > 0 ||
+		parsed.UsageMetadata.CandidatesTokenCount > 0 ||
+		parsed.UsageMetadata.ResponseTokenCount > 0 ||
+		parsed.UsageMetadata.ThoughtsTokenCount > 0 {
 		t.PromptTokens = parsed.UsageMetadata.PromptTokenCount
 		t.CachedTokens = parsed.UsageMetadata.CachedContentTokenCount
 		t.OutputTokens = parsed.UsageMetadata.CandidatesTokenCount
+		if t.OutputTokens == 0 {
+			t.OutputTokens = parsed.UsageMetadata.ResponseTokenCount
+		}
 		t.ThinkingTokens = parsed.UsageMetadata.ThoughtsTokenCount
-	} else if parsed.Usage.TotalInputTokens > 0 || parsed.Usage.TotalOutputTokens > 0 || parsed.Usage.TotalThoughtTokens > 0 {
+	} else if parsed.Usage.hasTokens() {
 		t.PromptTokens = parsed.Usage.TotalInputTokens
 		t.CachedTokens = parsed.Usage.TotalCachedTokens
 		t.OutputTokens = parsed.Usage.TotalOutputTokens
 		t.ThinkingTokens = parsed.Usage.TotalThoughtTokens
-	} else if parsed.Interaction.Usage.TotalInputTokens > 0 || parsed.Interaction.Usage.TotalOutputTokens > 0 {
+	} else if parsed.Interaction.Usage.hasTokens() {
 		t.PromptTokens = parsed.Interaction.Usage.TotalInputTokens
 		t.CachedTokens = parsed.Interaction.Usage.TotalCachedTokens
 		t.OutputTokens = parsed.Interaction.Usage.TotalOutputTokens
@@ -286,11 +348,20 @@ func TapServerFrame(frame []byte) FrameTelemetry {
 	}
 
 	t.AudioSeconds = parsed.Usage.AudioSeconds
+	if t.AudioSeconds == 0 {
+		t.AudioSeconds = parsed.Interaction.Usage.AudioSeconds
+	}
 	if t.AudioSeconds == 0 && parsed.SessionDurationSeconds > 0 {
 		t.AudioSeconds = parsed.SessionDurationSeconds
 	}
 	t.VideoSeconds = parsed.Usage.VideoSeconds
+	if t.VideoSeconds == 0 {
+		t.VideoSeconds = parsed.Interaction.Usage.VideoSeconds
+	}
 	t.StandbySeconds = parsed.Usage.StandbySeconds
+	if t.StandbySeconds == 0 {
+		t.StandbySeconds = parsed.Interaction.Usage.StandbySeconds
+	}
 	return t
 }
 
