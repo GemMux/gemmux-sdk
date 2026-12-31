@@ -149,27 +149,41 @@ func RewriteFirstFrameModel(mode Mode, frame []byte, backendFamily, projectID, l
 
 // BuildUpstreamWSURL computes the upstream WebSocket URL and auth headers for AI Studio or Vertex AI.
 func BuildUpstreamWSURL(mode Mode, backendFamily, aiStudioBaseURL, projectID, location, apiKey, bearerToken, authToken, rawQuery string) (string, http.Header, error) {
+	switch mode {
+	case ModeLiveInteractions, ModeBidiLegacy:
+	default:
+		return "", nil, fmt.Errorf("live: unsupported mode %q", mode)
+	}
+
 	headers := make(http.Header)
 	q, _ := url.ParseQuery(rawQuery)
 	if q == nil {
 		q = url.Values{}
 	}
 	q.Del("key")
+	q.Del("auth_token")
 
 	if strings.EqualFold(backendFamily, "vertex") {
-		loc := location
+		loc := strings.TrimSpace(location)
 		if loc == "" {
 			loc = "global"
 		}
+		if loc != "global" && !isValidVertexLocation(loc) {
+			return "", nil, fmt.Errorf("live: invalid vertex location %q", location)
+		}
 		host := "wss://aiplatform.googleapis.com"
-		if !strings.EqualFold(loc, "global") {
+		if loc != "global" {
 			host = fmt.Sprintf("wss://%s-aiplatform.googleapis.com", loc)
 		}
 		var path string
 		if mode == ModeLiveInteractions {
-			path = fmt.Sprintf("/v1beta1/projects/%s/locations/%s/interactions/live", url.PathEscape(projectID), url.PathEscape(loc))
+			proj := strings.TrimSpace(projectID)
+			if proj == "" {
+				return "", nil, fmt.Errorf("live: vertex project_id is required for %s", mode)
+			}
+			path = fmt.Sprintf("/v1beta1/projects/%s/locations/%s/interactions/live", url.PathEscape(proj), url.PathEscape(loc))
 		} else {
-			path = fmt.Sprintf("/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent")
+			path = "/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent"
 		}
 		if bearerToken != "" {
 			headers.Set("Authorization", "Bearer "+bearerToken)
@@ -185,16 +199,25 @@ func BuildUpstreamWSURL(mode Mode, backendFamily, aiStudioBaseURL, projectID, lo
 		return host + path, headers, nil
 	}
 
-	// Google AI Studio (supports custom base_url http/https -> ws/wss)
-	base := strings.TrimRight(aiStudioBaseURL, "/")
+	// Google AI Studio (supports custom base_url http/https/ws/wss -> ws/wss)
+	base := strings.TrimSpace(aiStudioBaseURL)
 	if base == "" {
 		base = "https://generativelanguage.googleapis.com"
 	}
-	switch {
-	case strings.HasPrefix(base, "https://"):
-		base = "wss://" + strings.TrimPrefix(base, "https://")
-	case strings.HasPrefix(base, "http://"):
-		base = "ws://" + strings.TrimPrefix(base, "http://")
+	u, err := url.Parse(base)
+	if err != nil {
+		return "", nil, fmt.Errorf("live: invalid aiStudioBaseURL %q: %w", aiStudioBaseURL, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "ws":
+		u.Scheme = "ws"
+	case "https", "wss":
+		u.Scheme = "wss"
+	default:
+		return "", nil, fmt.Errorf("live: unsupported aiStudioBaseURL scheme %q", u.Scheme)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", nil, fmt.Errorf("live: aiStudioBaseURL missing host %q", aiStudioBaseURL)
 	}
 
 	var path string
@@ -209,10 +232,31 @@ func BuildUpstreamWSURL(mode Mode, backendFamily, aiStudioBaseURL, projectID, lo
 	} else if apiKey != "" {
 		headers.Set("x-goog-api-key", apiKey)
 	}
-	if enc := q.Encode(); enc != "" {
-		return base + path + "?" + enc, headers, nil
+	u.Path = strings.TrimRight(u.Path, "/") + path
+	u.RawPath = ""
+	u.RawQuery = q.Encode()
+	u.Fragment = ""
+	return u.String(), headers, nil
+}
+
+// isValidVertexLocation reports whether loc is a valid lowercase DNS label
+// (a-z, 0-9, and internal hyphens only, 1..63 characters) so host injection cannot occur.
+func isValidVertexLocation(loc string) bool {
+	if len(loc) == 0 || len(loc) > 63 {
+		return false
 	}
-	return base + path, headers, nil
+	if loc[0] == '-' || loc[len(loc)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(loc); i++ {
+		c := loc[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // TapServerFrame extracts non-destructive usage, status, and duration telemetry from server JSON frames.
