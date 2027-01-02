@@ -308,14 +308,20 @@ func (u serverFrameUsage) hasTokens() bool {
 func TapServerFrame(frame []byte) FrameTelemetry {
 	var t FrameTelemetry
 	trimmed := bytes.TrimSpace(frame)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	if len(trimmed) == 0 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 		return t
 	}
-	// Quick skip for pure audio output frames lacking usage/status metadata.
-	if !bytes.Contains(trimmed, []byte("usage")) &&
-		!bytes.Contains(trimmed, []byte("interaction")) &&
-		!bytes.Contains(trimmed, []byte("status")) &&
-		!bytes.Contains(trimmed, []byte("session_duration_seconds")) {
+	// Quick skip for pure media delta frames lacking usage/status/interaction metadata.
+	if !bytes.Contains(trimmed, []byte(`"usage"`)) &&
+		!bytes.Contains(trimmed, []byte(`"usageMetadata"`)) &&
+		!bytes.Contains(trimmed, []byte(`"status"`)) &&
+		!bytes.Contains(trimmed, []byte(`"session_duration_seconds"`)) &&
+		!bytes.Contains(trimmed, []byte(`"interaction"`)) {
+		if bytes.Contains(trimmed, []byte(`"interaction_id"`)) {
+			if id, ok := vertexnorm.ExtractTopLevelStringField(trimmed, "interaction_id"); ok {
+				t.InteractionID = id
+			}
+		}
 		return t
 	}
 
