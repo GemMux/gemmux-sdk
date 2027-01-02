@@ -318,84 +318,100 @@ type valueSpan struct {
 
 // findTopLevelValueSpan scans a JSON object at depth 1 and returns the exact
 // byte offsets [start, end) of the final value associated with targetKey
-// (matching last-key-wins JSON semantics).
+// (matching last-key-wins JSON semantics) without heap allocations on the
+// unescaped-key fast path.
 func findTopLevelValueSpan(raw []byte, targetKey string) (int, int, bool, error) {
-	spans, err := findTopLevelValueSpans(raw, targetKey)
-	if err != nil || len(spans) == 0 {
+	var lastStart, lastEnd int
+	found := false
+	err := scanTopLevelKey(raw, targetKey, func(valStart, valEnd int) {
+		lastStart = valStart
+		lastEnd = valEnd
+		found = true
+	})
+	if err != nil || !found {
 		return 0, 0, false, err
 	}
-	last := spans[len(spans)-1]
-	return last.start, last.end, true, nil
+	return lastStart, lastEnd, true, nil
 }
 
 // findTopLevelValueSpans scans a JSON object at depth 1 through its closing
 // brace and collects the exact byte offsets [start, end) of every value
 // associated with targetKey in source order.
 func findTopLevelValueSpans(raw []byte, targetKey string) ([]valueSpan, error) {
+	var spans []valueSpan
+	err := scanTopLevelKey(raw, targetKey, func(valStart, valEnd int) {
+		spans = append(spans, valueSpan{start: valStart, end: valEnd})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return spans, nil
+}
+
+func scanTopLevelKey(raw []byte, targetKey string, onMatch func(valStart, valEnd int)) error {
 	i := skipWS(raw, 0)
 	if i >= len(raw) || raw[i] != '{' {
-		return nil, nil
+		return nil
 	}
 	i = skipWS(raw, i+1)
 	if i >= len(raw) {
-		return nil, fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
+		return fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
 	}
 	if raw[i] == '}' {
-		return nil, nil
+		return nil
 	}
 
-	var spans []valueSpan
 	for {
 		if raw[i] != '"' {
-			return nil, fmt.Errorf("vertexnorm: expected key string at offset %d", i)
+			return fmt.Errorf("vertexnorm: expected key string at offset %d", i)
 		}
 
 		keyStart := i
 		keyEnd, err := scanJSONStringEnd(raw, i)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		i = skipWS(raw, keyEnd)
 		if i >= len(raw) || raw[i] != ':' {
-			return nil, fmt.Errorf("vertexnorm: expected ':' at offset %d", i)
+			return fmt.Errorf("vertexnorm: expected ':' at offset %d", i)
 		}
 		i = skipWS(raw, i+1)
 		valStart := i
 		valEnd, err := scanJSONValueEnd(raw, valStart)
 		if err != nil {
-			return nil, err
+			return err
 		}
 
 		// Fast path comparison for unescaped keys.
 		matched := false
 		inner := raw[keyStart+1 : keyEnd-1]
-		if !bytes.ContainsRune(inner, '\\') {
+		if bytes.IndexByte(inner, '\\') < 0 {
 			matched = string(inner) == targetKey
 		} else {
 			var decodedKey string
 			if err := json.Unmarshal(raw[keyStart:keyEnd], &decodedKey); err != nil {
-				return nil, err
+				return err
 			}
 			matched = decodedKey == targetKey
 		}
 
 		if matched {
-			spans = append(spans, valueSpan{start: valStart, end: valEnd})
+			onMatch(valStart, valEnd)
 		}
 
 		i = skipWS(raw, valEnd)
 		if i >= len(raw) {
-			return nil, fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
+			return fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
 		}
 		if raw[i] == '}' {
-			return spans, nil
+			return nil
 		}
 		if raw[i] != ',' {
-			return nil, fmt.Errorf("vertexnorm: expected ',' or '}' at offset %d", i)
+			return fmt.Errorf("vertexnorm: expected ',' or '}' at offset %d", i)
 		}
 		i = skipWS(raw, i+1)
 		if i >= len(raw) {
-			return nil, fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
+			return fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
 		}
 	}
 }
@@ -475,41 +491,130 @@ func scanJSONValueEnd(b []byte, i int) (int, error) {
 	}
 }
 
+type byteEdit struct {
+	start       int
+	end         int
+	replacement string
+}
+
+// isValidRoleValue reports whether raw JSON value val represents a non-empty,
+// non-whitespace-only string. Unescaped strings are checked with zero
+// allocations; escaped strings are decoded via json.Unmarshal.
+func isValidRoleValue(val []byte) (bool, error) {
+	if len(val) < 2 || val[0] != '"' || val[len(val)-1] != '"' {
+		return false, nil
+	}
+	inner := val[1 : len(val)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return len(bytes.TrimSpace(inner)) > 0, nil
+	}
+	var decoded string
+	if err := json.Unmarshal(val, &decoded); err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(decoded) != "", nil
+}
+
 // EnsureVertexContentRoles checks Gemini :generateContent JSON payloads and
-// injects `"role": "user"` into any contents[] element that omits "role".
-// Vertex AI rejects contents items without an explicit role, whereas AI Studio allows it.
-// If every contents element already has a role, raw is returned untouched.
+// injects `"role":"user"` into any contents[] object that omits "role" or sets
+// it to an empty/whitespace/non-string value. Vertex AI rejects contents items
+// without an explicit role, whereas AI Studio allows it.
+//
+// Scanning and splicing operate on exact byte spans so no-op calls perform zero
+// heap allocations and mutated payloads preserve top-level key ordering,
+// whitespace, and nested bytes outside the modified contents objects
+// bit-for-bit (protecting Gemini 4 implicit prefix caches).
 func EnsureVertexContentRoles(raw []byte) ([]byte, bool, error) {
-	if !bytes.Contains(raw, []byte(`"contents"`)) {
-		return raw, false, nil
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return raw, false, err
-	}
-	contents, ok := doc["contents"].([]any)
-	if !ok || len(contents) == 0 {
-		return raw, false, nil
-	}
-	changed := false
-	for _, item := range contents {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		role, _ := m["role"].(string)
-		if strings.TrimSpace(role) == "" {
-			m["role"] = "user"
-			changed = true
-		}
-	}
-	if !changed {
-		return raw, false, nil
-	}
-	out, err := json.Marshal(doc)
+	contentsStart, contentsEnd, found, err := findTopLevelValueSpan(raw, "contents")
 	if err != nil {
 		return raw, false, err
 	}
+	if !found || contentsStart >= contentsEnd || raw[contentsStart] != '[' {
+		return raw, false, nil
+	}
+	if raw[contentsEnd-1] != ']' {
+		return raw, false, fmt.Errorf("vertexnorm: malformed contents array")
+	}
+
+	limit := contentsEnd - 1
+	i := skipWS(raw, contentsStart+1)
+	if i == limit {
+		return raw, false, nil
+	}
+
+	var edits []byteEdit
+	for {
+		if i >= limit {
+			return raw, false, fmt.Errorf("vertexnorm: unexpected end of contents array at offset %d", i)
+		}
+		elemStart := i
+		elemEnd, err := scanJSONValueEnd(raw[:limit], elemStart)
+		if err != nil {
+			return raw, false, err
+		}
+
+		if raw[elemStart] == '{' {
+			elem := raw[elemStart:elemEnd]
+			roleStart, roleEnd, roleFound, err := findTopLevelValueSpan(elem, "role")
+			if err != nil {
+				return raw, false, err
+			}
+			if !roleFound {
+				firstNonWS := skipWS(elem, 1)
+				if firstNonWS < len(elem) && elem[firstNonWS] == '}' {
+					edits = append(edits, byteEdit{
+						start:       elemStart + 1,
+						end:         elemStart + 1,
+						replacement: `"role":"user"`,
+					})
+				} else {
+					edits = append(edits, byteEdit{
+						start:       elemStart + 1,
+						end:         elemStart + 1,
+						replacement: `"role":"user",`,
+					})
+				}
+			} else {
+				valid, err := isValidRoleValue(elem[roleStart:roleEnd])
+				if err != nil {
+					return raw, false, err
+				}
+				if !valid {
+					edits = append(edits, byteEdit{
+						start:       elemStart + roleStart,
+						end:         elemStart + roleEnd,
+						replacement: `"user"`,
+					})
+				}
+			}
+		}
+
+		i = skipWS(raw, elemEnd)
+		if i == limit {
+			break
+		}
+		if i > limit || raw[i] != ',' {
+			return raw, false, fmt.Errorf("vertexnorm: expected ',' or ']' in contents array at offset %d", i)
+		}
+		i = skipWS(raw, i+1)
+	}
+
+	if len(edits) == 0 {
+		return raw, false, nil
+	}
+
+	totalDelta := 0
+	for _, ed := range edits {
+		totalDelta += len(ed.replacement) - (ed.end - ed.start)
+	}
+	out := make([]byte, 0, len(raw)+totalDelta)
+	cursor := 0
+	for _, ed := range edits {
+		out = append(out, raw[cursor:ed.start]...)
+		out = append(out, ed.replacement...)
+		cursor = ed.end
+	}
+	out = append(out, raw[cursor:]...)
 	return out, true, nil
 }
 
