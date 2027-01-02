@@ -2,6 +2,7 @@ package live
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -631,5 +632,277 @@ func BenchmarkTapServerFrame_64KiB_InteractionDelta(b *testing.B) {
 		if tel.InteractionID != "int_bench_64k" {
 			b.Fatalf("unexpected InteractionID: %q", tel.InteractionID)
 		}
+	}
+}
+
+func TestDetectMode(t *testing.T) {
+	tests := []struct {
+		name     string
+		path     string
+		wantMode Mode
+		wantOK   bool
+	}{
+		{
+			name:     "aistudio v1beta live interactions exact",
+			path:     "/v1beta/interactions/live",
+			wantMode: ModeLiveInteractions,
+			wantOK:   true,
+		},
+		{
+			name:     "aistudio v1 live interactions exact",
+			path:     "/v1/interactions/live",
+			wantMode: ModeLiveInteractions,
+			wantOK:   true,
+		},
+		{
+			name:     "aistudio v1beta live interactions trailing slash",
+			path:     "/v1beta/interactions/live/",
+			wantMode: ModeLiveInteractions,
+			wantOK:   true,
+		},
+		{
+			name:     "aistudio v1 live interactions trailing slash",
+			path:     "/v1/interactions/live/",
+			wantMode: ModeLiveInteractions,
+			wantOK:   true,
+		},
+		{
+			name:     "aistudio v1beta live interactions subpath",
+			path:     "/v1beta/interactions/live/session",
+			wantMode: ModeLiveInteractions,
+			wantOK:   true,
+		},
+		{
+			name:     "aistudio uppercase live interactions",
+			path:     "/V1BETA/INTERACTIONS/LIVE",
+			wantMode: ModeLiveInteractions,
+			wantOK:   true,
+		},
+		{
+			name:     "aistudio mixed case v1 live interactions with trailing slash",
+			path:     "/V1/Interactions/Live/",
+			wantMode: ModeLiveInteractions,
+			wantOK:   true,
+		},
+		{
+			name:     "aistudio bidi legacy",
+			path:     "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+			wantMode: ModeBidiLegacy,
+			wantOK:   true,
+		},
+		{
+			name:     "aistudio bidi legacy constrained",
+			path:     "/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained",
+			wantMode: ModeBidiLegacy,
+			wantOK:   true,
+		},
+		{
+			name:     "vertex bidi legacy",
+			path:     "/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent",
+			wantMode: ModeBidiLegacy,
+			wantOK:   true,
+		},
+		{
+			name:     "vertex bidi legacy constrained",
+			path:     "/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContentConstrained",
+			wantMode: ModeBidiLegacy,
+			wantOK:   true,
+		},
+		{
+			name:     "aistudio bidi legacy uppercase with trailing slash",
+			path:     "/WS/GOOGLE.AI.GENERATIVELANGUAGE.V1BETA.GENERATIVESERVICE.BIDIGENERATECONTENT/",
+			wantMode: ModeBidiLegacy,
+			wantOK:   true,
+		},
+		{
+			name:     "vertex bidi legacy trailing slash",
+			path:     "/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent/",
+			wantMode: ModeBidiLegacy,
+			wantOK:   true,
+		},
+		{
+			name:     "reject empty path",
+			path:     "",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject root path",
+			path:     "/",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject sibling interaction id with live underscore prefix",
+			path:     "/v1beta/interactions/live_123",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject sibling interaction id with live hyphen prefix",
+			path:     "/v1beta/interactions/live-session",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject interaction colon action on live id",
+			path:     "/v1beta/interactions/live:cancel",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject sibling interaction auth_tokens subroute",
+			path:     "/v1beta/interactions/live_123/auth_tokens",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject v1 sibling interaction id with live prefix",
+			path:     "/v1/interactions/live2",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject v1beta interactions collection",
+			path:     "/v1beta/interactions",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject rest files route containing bidigeneratecontent",
+			path:     "/v1beta/files/bidigeneratecontent",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject rest interactions route containing bidigeneratecontent",
+			path:     "/v1beta/interactions/bidigeneratecontent",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject rest v1 models route containing bidigeneratecontent",
+			path:     "/v1/models/bidigeneratecontent",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject rest files route containing constrained suffix",
+			path:     "/v1beta/files/BidiGenerateContentConstrained",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject ws path without method delimiter before bidigeneratecontent",
+			path:     "/ws/google.ai.generativelanguage.v1beta.GenerativeService.NotBidiGenerateContent",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject ws path with trailing characters after method",
+			path:     "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentExtra",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject ws path with extra subpath after method",
+			path:     "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent/extra",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject ws bare method without service name",
+			path:     "/ws/BidiGenerateContent",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject ws dot method without service name",
+			path:     "/ws/.BidiGenerateContent",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject ws double slash without service name",
+			path:     "/ws//BidiGenerateContent",
+			wantMode: "",
+			wantOK:   false,
+		},
+		{
+			name:     "reject ws different method",
+			path:     "/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/GenerateContent",
+			wantMode: "",
+			wantOK:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotMode, gotOK := DetectMode(tc.path)
+			if gotMode != tc.wantMode || gotOK != tc.wantOK {
+				t.Fatalf("DetectMode(%q) = (%q, %v), want (%q, %v)", tc.path, gotMode, gotOK, tc.wantMode, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestBuildCompleteFrame(t *testing.T) {
+	tests := []struct {
+		name          string
+		interactionID string
+		wantHasID     bool
+		wantID        string
+	}{
+		{
+			name:          "valid interaction id",
+			interactionID: "v1_live_123",
+			wantHasID:     true,
+			wantID:        "v1_live_123",
+		},
+		{
+			name:          "interaction id with surrounding whitespace is trimmed",
+			interactionID: " \t v1_live_456 \r\n ",
+			wantHasID:     true,
+			wantID:        "v1_live_456",
+		},
+		{
+			name:          "empty interaction id omits field",
+			interactionID: "",
+			wantHasID:     false,
+		},
+		{
+			name:          "whitespace-only interaction id omits field",
+			interactionID: "  \t\r\n  ",
+			wantHasID:     false,
+		},
+		{
+			name:          "interaction id with json special characters",
+			interactionID: "int_\"quoted\"\\slash\nline",
+			wantHasID:     true,
+			wantID:        "int_\"quoted\"\\slash\nline",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := BuildCompleteFrame(tc.interactionID)
+
+			var got map[string]any
+			if err := json.Unmarshal(raw, &got); err != nil {
+				t.Fatalf("BuildCompleteFrame(%q) returned invalid JSON %q: %v", tc.interactionID, raw, err)
+			}
+			if gotType, _ := got["type"].(string); gotType != "interaction.complete" {
+				t.Fatalf("type = %q, want %q (raw=%s)", gotType, "interaction.complete", raw)
+			}
+			idVal, hasID := got["interaction_id"]
+			if hasID != tc.wantHasID {
+				t.Fatalf("has interaction_id = %v, want %v (raw=%s)", hasID, tc.wantHasID, raw)
+			}
+			if tc.wantHasID {
+				if idStr, _ := idVal.(string); idStr != tc.wantID {
+					t.Fatalf("interaction_id = %q, want %q (raw=%s)", idStr, tc.wantID, raw)
+				}
+			}
+		})
 	}
 }
