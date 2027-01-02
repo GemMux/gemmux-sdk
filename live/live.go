@@ -45,13 +45,41 @@ type FrameTelemetry struct {
 func DetectMode(path string) (Mode, bool) {
 	p := strings.ToLower(path)
 	switch {
-	case strings.HasPrefix(p, "/v1beta/interactions/live") || strings.HasPrefix(p, "/v1/interactions/live"):
+	case hasPathSegmentPrefix(p, "/v1beta/interactions/live") || hasPathSegmentPrefix(p, "/v1/interactions/live"):
 		return ModeLiveInteractions, true
-	case strings.Contains(p, "bidigeneratecontent"):
+	case isBidiLegacyPath(p):
 		return ModeBidiLegacy, true
 	default:
 		return "", false
 	}
+}
+
+func hasPathSegmentPrefix(p, prefix string) bool {
+	if !strings.HasPrefix(p, prefix) {
+		return false
+	}
+	return len(p) == len(prefix) || p[len(prefix)] == '/'
+}
+
+func isBidiLegacyPath(p string) bool {
+	if !strings.HasPrefix(p, "/ws/") {
+		return false
+	}
+	rest := strings.TrimRight(p[len("/ws/"):], "/")
+	for _, suffix := range []string{
+		".bidigeneratecontent",
+		"/bidigeneratecontent",
+		".bidigeneratecontentconstrained",
+		"/bidigeneratecontentconstrained",
+	} {
+		if strings.HasSuffix(rest, suffix) {
+			service := rest[:len(rest)-len(suffix)]
+			if strings.Trim(service, "./") != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ExtractFirstFrameModel reads the requested model name from the initial WebSocket setup frame.
@@ -396,8 +424,8 @@ func isLikelyBase64Silence(frame []byte) bool {
 // BuildCompleteFrame builds the graceful stop event for Live Interactions cutoff.
 func BuildCompleteFrame(interactionID string) []byte {
 	payload := map[string]any{"type": "interaction.complete"}
-	if interactionID != "" {
-		payload["interaction_id"] = interactionID
+	if id := strings.TrimSpace(interactionID); id != "" {
+		payload["interaction_id"] = id
 	}
 	b, _ := json.Marshal(payload)
 	return b

@@ -743,6 +743,237 @@ func TestEnsureVertexContentRoles(t *testing.T) {
 	}
 }
 
+func TestEnsureVertexContentRolesPreservesPrefixOrderAndEdgeCases(t *testing.T) {
+	// Prefix-cache preservation: systemInstruction and tools come before contents
+	// with irregular whitespace and unicode escapes that must remain bit-for-bit identical.
+	prefix := "{\n  \"systemInstruction\": { \"z\": 1, \"a\": \"\\u4f60\\u597d\", \"parts\": [{\"text\": \"keep   exact   spaces\"}] },\n  \"tools\": [{\"functionDeclarations\": [{\"name\": \"lookup\"}]}],\n  \"contents\": ["
+	suffix := "]\n}"
+	raw := []byte(prefix + `{"parts":[{"text":"hello"}]}` + suffix)
+
+	out, changed, err := EnsureVertexContentRoles(raw)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if !changed {
+		t.Fatalf("expected changed=true")
+	}
+	want := prefix + `{"role":"user","parts":[{"text":"hello"}]}` + suffix
+	if string(out) != want {
+		t.Fatalf("byte-order preservation failed:\ngot:  %s\nwant: %s", out, want)
+	}
+	if !json.Valid(out) {
+		t.Fatalf("output is not valid JSON: %s", out)
+	}
+
+	cases := []struct {
+		name        string
+		raw         string
+		wantOut     string
+		wantChanged bool
+		wantErr     bool
+	}{
+		{
+			name:        "missing role in non-empty object",
+			raw:         `{"contents":[{"parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "empty content object",
+			raw:         `{"contents":[{}]}`,
+			wantOut:     `{"contents":[{"role":"user"}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "whitespace-only empty content object",
+			raw:         `{"contents":[{   }]}`,
+			wantOut:     `{"contents":[{"role":"user"   }]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "empty string role",
+			raw:         `{"contents":[{"role":"","parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "whitespace-only string role",
+			raw:         `{"contents":[{"role": "   ", "parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role": "user", "parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "unicode escaped whitespace role replaced",
+			raw:         `{"contents":[{"role":"\u0020\t\n","parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "unicode escaped valid role untouched",
+			raw:         `{"contents":[{"role":"us\u0065r","parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role":"us\u0065r","parts":[{"text":"hi"}]}]}`,
+			wantChanged: false,
+		},
+		{
+			name:        "unicode escaped role key untouched when valid",
+			raw:         `{"contents":[{"r\u006fle":"model","parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"r\u006fle":"model","parts":[{"text":"hi"}]}]}`,
+			wantChanged: false,
+		},
+		{
+			name:        "unicode escaped role key with blank value replaced",
+			raw:         `{"contents":[{"r\u006fle":"  ","parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"r\u006fle":"user","parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "non-string role null replaced",
+			raw:         `{"contents":[{"role": null, "parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role": "user", "parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "non-string role number replaced",
+			raw:         `{"contents":[{"role":123,"parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "non-string role boolean replaced",
+			raw:         `{"contents":[{"role":true,"parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "non-string role object replaced",
+			raw:         `{"contents":[{"role":{"a":1},"parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "multiple mixed content items",
+			raw:         `{"systemInstruction":{"parts":[{"text":"sys"}]},"contents":[{"role":"user","parts":[{"text":"1"}]},{"parts":[{"text":"2"}]},{"role":"model","parts":[{"text":"3"}]},{"role":""},{},{"role":null},null]}`,
+			wantOut:     `{"systemInstruction":{"parts":[{"text":"sys"}]},"contents":[{"role":"user","parts":[{"text":"1"}]},{"role":"user","parts":[{"text":"2"}]},{"role":"model","parts":[{"text":"3"}]},{"role":"user"},{"role":"user"},{"role":"user"},null]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "nested role inside parts does not satisfy content role",
+			raw:         `{"contents":[{"parts":[{"text":"hi","role":"user"}]}]}`,
+			wantOut:     `{"contents":[{"role":"user","parts":[{"text":"hi","role":"user"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "absent contents returns unchanged",
+			raw:         `{"systemInstruction":{"parts":[{"text":"sys"}]}}`,
+			wantOut:     `{"systemInstruction":{"parts":[{"text":"sys"}]}}`,
+			wantChanged: false,
+		},
+		{
+			name:        "empty contents array returns unchanged",
+			raw:         `{"contents":[]}`,
+			wantOut:     `{"contents":[]}`,
+			wantChanged: false,
+		},
+		{
+			name:        "non-array contents returns unchanged",
+			raw:         `{"contents":{"parts":[{"text":"hi"}]}}`,
+			wantOut:     `{"contents":{"parts":[{"text":"hi"}]}}`,
+			wantChanged: false,
+		},
+		{
+			name:        "null contents returns unchanged",
+			raw:         `{"contents":null}`,
+			wantOut:     `{"contents":null}`,
+			wantChanged: false,
+		},
+		{
+			name:        "non-object top-level JSON returns unchanged",
+			raw:         `["contents"]`,
+			wantOut:     `["contents"]`,
+			wantChanged: false,
+		},
+		{
+			name:        "truncated top-level object returns error",
+			raw:         `{"contents":[{"parts":[{"text":"hi"}]}`,
+			wantOut:     `{"contents":[{"parts":[{"text":"hi"}]}`,
+			wantErr:     true,
+		},
+		{
+			name:        "truncated contents array returns error",
+			raw:         `{"contents":[`,
+			wantOut:     `{"contents":[`,
+			wantErr:     true,
+		},
+		{
+			name:        "trailing comma in contents array returns error",
+			raw:         `{"contents":[{"role":"user"},]}`,
+			wantOut:     `{"contents":[{"role":"user"},]}`,
+			wantErr:     true,
+		},
+		{
+			name:        "missing comma in contents array returns error",
+			raw:         `{"contents":[{"role":"user"} {"role":"model"}]}`,
+			wantOut:     `{"contents":[{"role":"user"} {"role":"model"}]}`,
+			wantErr:     true,
+		},
+		{
+			name:        "malformed content object returns error",
+			raw:         `{"contents":[{"role":"user",}]}`,
+			wantOut:     `{"contents":[{"role":"user",}]}`,
+			wantErr:     true,
+		},
+		{
+			name:        "invalid escape in role value returns error",
+			raw:         `{"contents":[{"role":"bad\q"}]}`,
+			wantOut:     `{"contents":[{"role":"bad\q"}]}`,
+			wantErr:     true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := []byte(tc.raw)
+			got, changed, err := EnsureVertexContentRoles(in)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got (%q, %v)", got, changed)
+				}
+				if changed || string(got) != tc.wantOut {
+					t.Fatalf("on error expected unchanged raw, got (%q, %v)", got, changed)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if changed != tc.wantChanged || string(got) != tc.wantOut {
+				t.Fatalf("got (%s, %v), want (%s, %v)", got, changed, tc.wantOut, tc.wantChanged)
+			}
+			if changed && !json.Valid(got) {
+				t.Fatalf("mutated output is not valid JSON: %s", got)
+			}
+		})
+	}
+}
+
+func BenchmarkEnsureVertexContentRoles_1MiB_NoOp(b *testing.B) {
+	media := bytes.Repeat([]byte("A"), 1<<20)
+	var buf bytes.Buffer
+	buf.WriteString(`{"systemInstruction":{"parts":[{"text":"You are a helpful assistant."}]},"tools":[{"functionDeclarations":[{"name":"search"}]}],"contents":[{"role":"user","parts":[{"text":"analyze this"},{"inlineData":{"mimeType":"image/png","data":"`)
+	buf.Write(media)
+	buf.WriteString(`"}}]},{"role":"model","parts":[{"text":"done"}]}]}`)
+	payload := buf.Bytes()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, changed, err := EnsureVertexContentRoles(payload)
+		if err != nil || changed || len(out) != len(payload) {
+			b.Fatalf("unexpected result: len=%d changed=%v err=%v", len(out), changed, err)
+		}
+	}
+}
+
 func TestRewriteVirtualFileURIs(t *testing.T) {
 	raw := []byte(`{"contents":[{"role":"user","parts":[{"fileData":{"fileUri":"https://generativelanguage.googleapis.com/v1beta/files/gmux_abc123"}}]}]}`)
 	out, changed, err := RewriteVirtualFileURIs(raw, func(id string) (FileResolution, error) {
