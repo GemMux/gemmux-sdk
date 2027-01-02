@@ -565,6 +565,45 @@ func TestTapServerFrame(t *testing.T) {
 			frame: `{"usage": {broken`,
 			want:  FrameTelemetry{},
 		},
+		{
+			name:  "large 64KiB live interactions media delta extracts interaction_id on fast path",
+			frame: `{"type":"interaction.delta","interaction_id":"int_delta_64k","delta":{"type":"audio","mime_type":"audio/pcm;rate=24000","data":"` + strings.Repeat("QUFB", 16384) + `"}}`,
+			want: FrameTelemetry{
+				InteractionID: "int_delta_64k",
+			},
+		},
+		{
+			name:  "large 64KiB live interactions media delta with interaction_id after delta",
+			frame: `{"type":"interaction.delta","delta":{"type":"audio","mime_type":"audio/pcm;rate=24000","data":"` + strings.Repeat("QUFB", 16384) + `"},"interaction_id":"int_after_delta"}`,
+			want: FrameTelemetry{
+				InteractionID: "int_after_delta",
+			},
+		},
+		{
+			name:  "pretty-printed nested interaction object still triggers full unmarshal",
+			frame: "{\n  \"type\" : \"interaction.completed\",\n  \"interaction\" : {\n    \"id\" : \"int_pretty\",\n    \"status\" : \"completed\",\n    \"usage\" : {\"total_input_tokens\": 12, \"total_output_tokens\": 34}\n  }\n}",
+			want: FrameTelemetry{
+				InteractionID: "int_pretty",
+				Status:        "completed",
+				PromptTokens:  12,
+				OutputTokens:  34,
+			},
+		},
+		{
+			name:  "nested interaction_id without top-level interaction_id is ignored on fast path",
+			frame: `{"type":"interaction.delta","delta":{"interaction_id":"nested_only","data":"AAAA"}}`,
+			want:  FrameTelemetry{},
+		},
+		{
+			name:  "malformed json with interaction_id returns empty telemetry",
+			frame: `{"type":"interaction.delta","interaction_id":"int_bad","delta":{broken}`,
+			want:  FrameTelemetry{},
+		},
+		{
+			name:  "non-string interaction_id returns empty telemetry",
+			frame: `{"type":"interaction.delta","interaction_id":12345,"delta":{"data":"AAAA"}}`,
+			want:  FrameTelemetry{},
+		},
 	}
 
 	for _, tc := range tests {
@@ -580,5 +619,17 @@ func TestTapServerFrame(t *testing.T) {
 				t.Fatalf("TapServerFrame mutated caller input slice: got %q, want %q", in, orig)
 			}
 		})
+	}
+}
+
+func BenchmarkTapServerFrame_64KiB_InteractionDelta(b *testing.B) {
+	frame := []byte(`{"type":"interaction.delta","interaction_id":"int_bench_64k","delta":{"type":"audio","mime_type":"audio/pcm;rate=24000","data":"` + strings.Repeat("QUFB", 16384) + `"}}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tel := TapServerFrame(frame)
+		if tel.InteractionID != "int_bench_64k" {
+			b.Fatalf("unexpected InteractionID: %q", tel.InteractionID)
+		}
 	}
 }
