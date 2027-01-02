@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.0.3] - 2027-01-02
+
+### Performance & Cache Preservation
+
+- `vertexnorm`: Replace full-tree JSON unmarshal/marshal in `EnsureVertexContentRoles` with depth-1 byte-span scanning and minimal in-place splicing, eliminating allocations on no-op payloads and preserving Gemini 4 implicit prefix caches (#10).
+- `vertexnorm`: Replace full-tree JSON rewrite in `RewriteVirtualFileURIs` with a byte-span JSON splicer and per-call resolver memoization, preserving untouched JSON key order and Unicode escapes (#12).
+- `live`: Tighten `TapServerFrame` fast-path guard so Live Interactions streaming media delta frames carrying only `interaction_id` bypass full `json.Unmarshal` (#11).
+
+### Security & Correctness
+
+- `vertexnorm`: Harden `RewriteVirtualFileURIs` & `HasVirtualFileURI` to detect JSON-escaped virtual file references (`files\/gmux_`, `\u0066iles/gmux_`), enforce authoritative resolved MIME types, cap unique virtual file lookups per payload (`MaxUniqueVirtualFileLookups = 128`), and prune tool/schema subtrees to prevent internal GCS bucket URI disclosure.
+- `live`: Enforce strict path segment and `/ws/` method boundaries in `DetectMode`, trim whitespace-only IDs in `BuildCompleteFrame`, and add comprehensive unit test coverage (#9).
+
 ## [1.0.2] - 2026-12-31
 
 ### Security & Hardening
