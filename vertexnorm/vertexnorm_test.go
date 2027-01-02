@@ -1,6 +1,10 @@
 package vertexnorm
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -739,6 +743,237 @@ func TestEnsureVertexContentRoles(t *testing.T) {
 	}
 }
 
+func TestEnsureVertexContentRolesPreservesPrefixOrderAndEdgeCases(t *testing.T) {
+	// Prefix-cache preservation: systemInstruction and tools come before contents
+	// with irregular whitespace and unicode escapes that must remain bit-for-bit identical.
+	prefix := "{\n  \"systemInstruction\": { \"z\": 1, \"a\": \"\\u4f60\\u597d\", \"parts\": [{\"text\": \"keep   exact   spaces\"}] },\n  \"tools\": [{\"functionDeclarations\": [{\"name\": \"lookup\"}]}],\n  \"contents\": ["
+	suffix := "]\n}"
+	raw := []byte(prefix + `{"parts":[{"text":"hello"}]}` + suffix)
+
+	out, changed, err := EnsureVertexContentRoles(raw)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if !changed {
+		t.Fatalf("expected changed=true")
+	}
+	want := prefix + `{"role":"user","parts":[{"text":"hello"}]}` + suffix
+	if string(out) != want {
+		t.Fatalf("byte-order preservation failed:\ngot:  %s\nwant: %s", out, want)
+	}
+	if !json.Valid(out) {
+		t.Fatalf("output is not valid JSON: %s", out)
+	}
+
+	cases := []struct {
+		name        string
+		raw         string
+		wantOut     string
+		wantChanged bool
+		wantErr     bool
+	}{
+		{
+			name:        "missing role in non-empty object",
+			raw:         `{"contents":[{"parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "empty content object",
+			raw:         `{"contents":[{}]}`,
+			wantOut:     `{"contents":[{"role":"user"}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "whitespace-only empty content object",
+			raw:         `{"contents":[{   }]}`,
+			wantOut:     `{"contents":[{"role":"user"   }]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "empty string role",
+			raw:         `{"contents":[{"role":"","parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "whitespace-only string role",
+			raw:         `{"contents":[{"role": "   ", "parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role": "user", "parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "unicode escaped whitespace role replaced",
+			raw:         `{"contents":[{"role":"\u0020\t\n","parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "unicode escaped valid role untouched",
+			raw:         `{"contents":[{"role":"us\u0065r","parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role":"us\u0065r","parts":[{"text":"hi"}]}]}`,
+			wantChanged: false,
+		},
+		{
+			name:        "unicode escaped role key untouched when valid",
+			raw:         `{"contents":[{"r\u006fle":"model","parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"r\u006fle":"model","parts":[{"text":"hi"}]}]}`,
+			wantChanged: false,
+		},
+		{
+			name:        "unicode escaped role key with blank value replaced",
+			raw:         `{"contents":[{"r\u006fle":"  ","parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"r\u006fle":"user","parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "non-string role null replaced",
+			raw:         `{"contents":[{"role": null, "parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role": "user", "parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "non-string role number replaced",
+			raw:         `{"contents":[{"role":123,"parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "non-string role boolean replaced",
+			raw:         `{"contents":[{"role":true,"parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "non-string role object replaced",
+			raw:         `{"contents":[{"role":{"a":1},"parts":[{"text":"hi"}]}]}`,
+			wantOut:     `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "multiple mixed content items",
+			raw:         `{"systemInstruction":{"parts":[{"text":"sys"}]},"contents":[{"role":"user","parts":[{"text":"1"}]},{"parts":[{"text":"2"}]},{"role":"model","parts":[{"text":"3"}]},{"role":""},{},{"role":null},null]}`,
+			wantOut:     `{"systemInstruction":{"parts":[{"text":"sys"}]},"contents":[{"role":"user","parts":[{"text":"1"}]},{"role":"user","parts":[{"text":"2"}]},{"role":"model","parts":[{"text":"3"}]},{"role":"user"},{"role":"user"},{"role":"user"},null]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "nested role inside parts does not satisfy content role",
+			raw:         `{"contents":[{"parts":[{"text":"hi","role":"user"}]}]}`,
+			wantOut:     `{"contents":[{"role":"user","parts":[{"text":"hi","role":"user"}]}]}`,
+			wantChanged: true,
+		},
+		{
+			name:        "absent contents returns unchanged",
+			raw:         `{"systemInstruction":{"parts":[{"text":"sys"}]}}`,
+			wantOut:     `{"systemInstruction":{"parts":[{"text":"sys"}]}}`,
+			wantChanged: false,
+		},
+		{
+			name:        "empty contents array returns unchanged",
+			raw:         `{"contents":[]}`,
+			wantOut:     `{"contents":[]}`,
+			wantChanged: false,
+		},
+		{
+			name:        "non-array contents returns unchanged",
+			raw:         `{"contents":{"parts":[{"text":"hi"}]}}`,
+			wantOut:     `{"contents":{"parts":[{"text":"hi"}]}}`,
+			wantChanged: false,
+		},
+		{
+			name:        "null contents returns unchanged",
+			raw:         `{"contents":null}`,
+			wantOut:     `{"contents":null}`,
+			wantChanged: false,
+		},
+		{
+			name:        "non-object top-level JSON returns unchanged",
+			raw:         `["contents"]`,
+			wantOut:     `["contents"]`,
+			wantChanged: false,
+		},
+		{
+			name:        "truncated top-level object returns error",
+			raw:         `{"contents":[{"parts":[{"text":"hi"}]}`,
+			wantOut:     `{"contents":[{"parts":[{"text":"hi"}]}`,
+			wantErr:     true,
+		},
+		{
+			name:        "truncated contents array returns error",
+			raw:         `{"contents":[`,
+			wantOut:     `{"contents":[`,
+			wantErr:     true,
+		},
+		{
+			name:        "trailing comma in contents array returns error",
+			raw:         `{"contents":[{"role":"user"},]}`,
+			wantOut:     `{"contents":[{"role":"user"},]}`,
+			wantErr:     true,
+		},
+		{
+			name:        "missing comma in contents array returns error",
+			raw:         `{"contents":[{"role":"user"} {"role":"model"}]}`,
+			wantOut:     `{"contents":[{"role":"user"} {"role":"model"}]}`,
+			wantErr:     true,
+		},
+		{
+			name:        "malformed content object returns error",
+			raw:         `{"contents":[{"role":"user",}]}`,
+			wantOut:     `{"contents":[{"role":"user",}]}`,
+			wantErr:     true,
+		},
+		{
+			name:        "invalid escape in role value returns error",
+			raw:         `{"contents":[{"role":"bad\q"}]}`,
+			wantOut:     `{"contents":[{"role":"bad\q"}]}`,
+			wantErr:     true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := []byte(tc.raw)
+			got, changed, err := EnsureVertexContentRoles(in)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got (%q, %v)", got, changed)
+				}
+				if changed || string(got) != tc.wantOut {
+					t.Fatalf("on error expected unchanged raw, got (%q, %v)", got, changed)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if changed != tc.wantChanged || string(got) != tc.wantOut {
+				t.Fatalf("got (%s, %v), want (%s, %v)", got, changed, tc.wantOut, tc.wantChanged)
+			}
+			if changed && !json.Valid(got) {
+				t.Fatalf("mutated output is not valid JSON: %s", got)
+			}
+		})
+	}
+}
+
+func BenchmarkEnsureVertexContentRoles_1MiB_NoOp(b *testing.B) {
+	media := bytes.Repeat([]byte("A"), 1<<20)
+	var buf bytes.Buffer
+	buf.WriteString(`{"systemInstruction":{"parts":[{"text":"You are a helpful assistant."}]},"tools":[{"functionDeclarations":[{"name":"search"}]}],"contents":[{"role":"user","parts":[{"text":"analyze this"},{"inlineData":{"mimeType":"image/png","data":"`)
+	buf.Write(media)
+	buf.WriteString(`"}}]},{"role":"model","parts":[{"text":"done"}]}]}`)
+	payload := buf.Bytes()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, changed, err := EnsureVertexContentRoles(payload)
+		if err != nil || changed || len(out) != len(payload) {
+			b.Fatalf("unexpected result: len=%d changed=%v err=%v", len(out), changed, err)
+		}
+	}
+}
+
 func TestRewriteVirtualFileURIs(t *testing.T) {
 	raw := []byte(`{"contents":[{"role":"user","parts":[{"fileData":{"fileUri":"https://generativelanguage.googleapis.com/v1beta/files/gmux_abc123"}}]}]}`)
 	out, changed, err := RewriteVirtualFileURIs(raw, func(id string) (FileResolution, error) {
@@ -756,6 +991,384 @@ func TestRewriteVirtualFileURIs(t *testing.T) {
 	}
 	if !strings.Contains(s, `"mimeType":"audio/mpeg"`) {
 		t.Fatalf("missing backfilled mimeType in %s", s)
+	}
+}
+
+func TestRewriteVirtualFileURIsPreservesByteOrderAndEscapes(t *testing.T) {
+	// Deliberate key order (systemInstruction before contents, z before a),
+	// irregular whitespace, and unicode escapes (\u4f60\u597d) that MUST remain
+	// bit-for-bit identical for Gemini 4 implicit prefix caching.
+	raw := []byte("{\n" +
+		"  \"systemInstruction\":  { \"z\": 1, \"a\": \"\\u4f60\\u597d\" },\n" +
+		"  \"contents\": [\n" +
+		"    {\n" +
+		"      \"role\": \"user\",\n" +
+		"      \"parts\": [\n" +
+		"        { \"text\": \"keep   exact   spaces\" },\n" +
+		"        { \"fileData\": { \"fileUri\": \"https://generativelanguage.googleapis.com/v1beta/files/gmux_camel1\" } },\n" +
+		"        { \"file_data\": { \"file_uri\": \"files/gmux_snake1\" } },\n" +
+		"        { \"input\": { \"uri\": \"files/gmux_uri1?alt=media\" } }\n" +
+		"      ]\n" +
+		"    }\n" +
+		"  ]\n" +
+		"}")
+
+	out, changed, err := RewriteVirtualFileURIs(raw, func(id string) (FileResolution, error) {
+		switch id {
+		case "gmux_camel1":
+			return FileResolution{URI: "gs://bucket/camel1", MIMEType: "audio/mpeg"}, nil
+		case "gmux_snake1":
+			return FileResolution{URI: "gs://bucket/snake1", MIMEType: "image/png"}, nil
+		case "gmux_uri1":
+			return FileResolution{URI: "gs://bucket/uri1", MIMEType: "video/mp4"}, nil
+		default:
+			t.Fatalf("unexpected id %q", id)
+			return FileResolution{}, nil
+		}
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if !changed {
+		t.Fatalf("expected changed=true")
+	}
+
+	want := "{\n" +
+		"  \"systemInstruction\":  { \"z\": 1, \"a\": \"\\u4f60\\u597d\" },\n" +
+		"  \"contents\": [\n" +
+		"    {\n" +
+		"      \"role\": \"user\",\n" +
+		"      \"parts\": [\n" +
+		"        { \"text\": \"keep   exact   spaces\" },\n" +
+		"        { \"fileData\": { \"fileUri\": \"gs://bucket/camel1\",\"mimeType\":\"audio/mpeg\" } },\n" +
+		"        { \"file_data\": { \"file_uri\": \"gs://bucket/snake1\",\"mime_type\":\"image/png\" } },\n" +
+		"        { \"input\": { \"uri\": \"gs://bucket/uri1\",\"mime_type\":\"video/mp4\" } }\n" +
+		"      ]\n" +
+		"    }\n" +
+		"  ]\n" +
+		"}"
+	if string(out) != want {
+		t.Fatalf("byte-order preservation failed:\ngot:\n%s\nwant:\n%s", out, want)
+	}
+	if !json.Valid(out) {
+		t.Fatalf("rewritten output is not valid JSON: %s", out)
+	}
+}
+
+func TestRewriteVirtualFileURIsPerCallMemoization(t *testing.T) {
+	raw := []byte(`{"systemInstruction":{"parts":[{"text":"sys"}]},"contents":[{"role":"user","parts":[{"fileData":{"fileUri":"https://generativelanguage.googleapis.com/v1beta/files/gmux_dup1"}},{"fileData":{"fileUri":"files/gmux_dup1"}},{"file_data":{"file_uri":"files/gmux_dup2"}},{"input":{"uri":"files/gmux_dup1#frag"}}]}]}`)
+
+	calls := make(map[string]int)
+	out, changed, err := RewriteVirtualFileURIs(raw, func(id string) (FileResolution, error) {
+		calls[id]++
+		return FileResolution{URI: "gs://bucket-a/" + id, MIMEType: "audio/mpeg"}, nil
+	})
+	if err != nil || !changed {
+		t.Fatalf("unexpected result: changed=%v err=%v", changed, err)
+	}
+	if calls["gmux_dup1"] != 1 {
+		t.Fatalf("expected gmux_dup1 to be resolved once, got %d", calls["gmux_dup1"])
+	}
+	if calls["gmux_dup2"] != 1 {
+		t.Fatalf("expected gmux_dup2 to be resolved once, got %d", calls["gmux_dup2"])
+	}
+	if !json.Valid(out) {
+		t.Fatalf("invalid JSON output: %s", out)
+	}
+	if strings.Count(string(out), `"gs://bucket-a/gmux_dup1"`) != 3 {
+		t.Fatalf("expected 3 rewritten gmux_dup1 occurrences, got %s", out)
+	}
+
+	// A second call must NOT reuse results from the first call (candidate retry loop).
+	calls2 := 0
+	out2, changed2, err := RewriteVirtualFileURIs(raw, func(id string) (FileResolution, error) {
+		calls2++
+		return FileResolution{URI: "gs://bucket-b/" + id, MIMEType: "audio/wav"}, nil
+	})
+	if err != nil || !changed2 {
+		t.Fatalf("second call failed: changed=%v err=%v", changed2, err)
+	}
+	if calls2 != 2 {
+		t.Fatalf("expected 2 unique resolver calls on second invocation, got %d", calls2)
+	}
+	if !strings.Contains(string(out2), `"gs://bucket-b/gmux_dup1"`) {
+		t.Fatalf("second call did not use fresh resolution: %s", out2)
+	}
+}
+
+func TestRewriteVirtualFileURIsMIMEBackfillCases(t *testing.T) {
+	resolve := func(id string) (FileResolution, error) {
+		if id == "gmux_nomime" {
+			return FileResolution{URI: "files/upstream_nomime", MIMEType: ""}, nil
+		}
+		return FileResolution{URI: "gs://bucket/" + id, MIMEType: "audio/mpeg"}, nil
+	}
+
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "absent mimeType inserted after fileUri",
+			raw:  `{"fileUri":"files/gmux_1"}`,
+			want: `{"fileUri":"gs://bucket/gmux_1","mimeType":"audio/mpeg"}`,
+		},
+		{
+			name: "empty mimeType before fileUri replaced",
+			raw:  `{"mimeType":"","fileUri":"files/gmux_1"}`,
+			want: `{"mimeType":"audio/mpeg","fileUri":"gs://bucket/gmux_1"}`,
+		},
+		{
+			name: "whitespace-only mimeType after fileUri replaced",
+			raw:  `{"fileUri":"files/gmux_1","mimeType":"  \t\n "}`,
+			want: `{"fileUri":"gs://bucket/gmux_1","mimeType":"audio/mpeg"}`,
+		},
+		{
+			name: "unicode-escaped whitespace mimeType replaced",
+			raw:  `{"fileUri":"files/gmux_1","mimeType":"\u0020"}`,
+			want: `{"fileUri":"gs://bucket/gmux_1","mimeType":"audio/mpeg"}`,
+		},
+		{
+			name: "non-string null mimeType replaced",
+			raw:  `{"fileUri":"files/gmux_1","mimeType":null}`,
+			want: `{"fileUri":"gs://bucket/gmux_1","mimeType":"audio/mpeg"}`,
+		},
+		{
+			name: "non-string number mimeType replaced",
+			raw:  `{"mimeType":123,"fileUri":"files/gmux_1"}`,
+			want: `{"mimeType":"audio/mpeg","fileUri":"gs://bucket/gmux_1"}`,
+		},
+		{
+			name: "non-string object mimeType with nested virtual file replaced cleanly",
+			raw:  `{"fileUri":"files/gmux_1","mimeType":{"uri":"files/gmux_2"}}`,
+			want: `{"fileUri":"gs://bucket/gmux_1","mimeType":"audio/mpeg"}`,
+		},
+		{
+			name: "matching mimeType preserved untouched",
+			raw:  `{"fileUri":"files/gmux_1","mimeType":"audio/mpeg"}`,
+			want: `{"fileUri":"gs://bucket/gmux_1","mimeType":"audio/mpeg"}`,
+		},
+		{
+			name: "mismatched client mimeType overwritten with authoritative resolved MIME",
+			raw:  `{"fileUri":"files/gmux_1","mimeType":"image/png"}`,
+			want: `{"fileUri":"gs://bucket/gmux_1","mimeType":"audio/mpeg"}`,
+		},
+		{
+			name: "absent mime_type inserted for file_uri",
+			raw:  `{"file_uri":"files/gmux_1"}`,
+			want: `{"file_uri":"gs://bucket/gmux_1","mime_type":"audio/mpeg"}`,
+		},
+		{
+			name: "absent mime_type inserted for uri",
+			raw:  `{"uri":"files/gmux_1"}`,
+			want: `{"uri":"gs://bucket/gmux_1","mime_type":"audio/mpeg"}`,
+		},
+		{
+			name: "empty mime_type before uri replaced",
+			raw:  `{"mime_type":"   ","uri":"files/gmux_1"}`,
+			want: `{"mime_type":"audio/mpeg","uri":"gs://bucket/gmux_1"}`,
+		},
+		{
+			name: "non-string bool mime_type replaced for file_uri",
+			raw:  `{"file_uri":"files/gmux_1","mime_type":false}`,
+			want: `{"file_uri":"gs://bucket/gmux_1","mime_type":"audio/mpeg"}`,
+		},
+		{
+			name: "mismatched client mime_type overwritten with authoritative resolved MIME",
+			raw:  `{"mime_type":"video/mp4","uri":"files/gmux_1"}`,
+			want: `{"mime_type":"audio/mpeg","uri":"gs://bucket/gmux_1"}`,
+		},
+		{
+			name: "escaped fileUri and escaped empty mimeType keys",
+			raw:  `{"file\u0055ri":"files/gmux_1","mime\u0054ype":""}`,
+			want: `{"file\u0055ri":"gs://bucket/gmux_1","mime\u0054ype":"audio/mpeg"}`,
+		},
+		{
+			name: "escaped fileUri and escaped matching mimeType preserved",
+			raw:  `{"file\u0055ri":"files/gmux_1","mime\u0054ype":"audio/mpeg"}`,
+			want: `{"file\u0055ri":"gs://bucket/gmux_1","mime\u0054ype":"audio/mpeg"}`,
+		},
+		{
+			name: "escaped slash in virtual file URI detected and rewritten",
+			raw:  `{"fileData":{"fileUri":"files\/gmux_1"}}`,
+			want: `{"fileData":{"fileUri":"gs://bucket/gmux_1","mimeType":"audio/mpeg"}}`,
+		},
+		{
+			name: "unicode-escaped virtual file URI detected and rewritten",
+			raw:  `{"fileData":{"fileUri":"\u0066iles\u002fgmux_1"}}`,
+			want: `{"fileData":{"fileUri":"gs://bucket/gmux_1","mimeType":"audio/mpeg"}}`,
+		},
+		{
+			name: "escaped file_uri and escaped null mime_type keys",
+			raw:  `{"file\u005furi":"files/gmux_1","mime\u005ftype":null}`,
+			want: `{"file\u005furi":"gs://bucket/gmux_1","mime\u005ftype":"audio/mpeg"}`,
+		},
+		{
+			name: "empty resolver MIMEType does not insert mimeType",
+			raw:  `{"fileUri":"files/gmux_nomime"}`,
+			want: `{"fileUri":"files/upstream_nomime"}`,
+		},
+		{
+			name: "nested objects and top-level array",
+			raw:  `[{"a":{"fileUri":"files/gmux_1","nested":{"uri":"files/gmux_2"}}}]`,
+			want: `[{"a":{"fileUri":"gs://bucket/gmux_1","nested":{"uri":"gs://bucket/gmux_2","mime_type":"audio/mpeg"},"mimeType":"audio/mpeg"}}]`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, changed, err := RewriteVirtualFileURIs([]byte(tc.raw), resolve)
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if !changed {
+				t.Fatalf("expected changed=true")
+			}
+			if string(out) != tc.want {
+				t.Fatalf("got  %s\nwant %s", out, tc.want)
+			}
+			if !json.Valid(out) {
+				t.Fatalf("output is not valid JSON: %s", out)
+			}
+		})
+	}
+}
+
+func TestRewriteVirtualFileURIsFalsePositiveAndErrors(t *testing.T) {
+	t.Run("false positive marker in prompt text returns original slice untouched", func(t *testing.T) {
+		raw := []byte(`{"contents":[{"role":"user","parts":[{"text":"Please explain files/gmux_example in detail"}]}]}`)
+		called := false
+		out, changed, err := RewriteVirtualFileURIs(raw, func(id string) (FileResolution, error) {
+			called = true
+			return FileResolution{URI: "gs://should-not-run"}, nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if changed {
+			t.Fatalf("expected changed=false")
+		}
+		if called {
+			t.Fatalf("expected resolver not to be called")
+		}
+		if &out[0] != &raw[0] {
+			t.Fatalf("expected original byte slice to be returned without reallocation")
+		}
+	})
+
+	t.Run("tool and schema subtrees are pruned to prevent GCS bucket URI disclosure", func(t *testing.T) {
+		raw := []byte(`{"tools":[{"functionDeclarations":[{"name":"echo","parameters":{"uri":"files/gmux_secret"}}]}],"responseSchema":{"uri":"files/gmux_secret2"}}`)
+		called := false
+		out, changed, err := RewriteVirtualFileURIs(raw, func(id string) (FileResolution, error) {
+			called = true
+			return FileResolution{URI: "gs://internal-bucket/" + id, MIMEType: "application/pdf"}, nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if changed || called {
+			t.Fatalf("expected tool/schema subtrees to be pruned, got changed=%v called=%v out=%s", changed, called, out)
+		}
+	})
+
+	t.Run("unique virtual file lookup cap blocks lookup amplification", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString(`{"contents":[{"role":"user","parts":[`)
+		for i := 0; i <= MaxUniqueVirtualFileLookups; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(`{"fileData":{"fileUri":"files/gmux_u`)
+			sb.WriteString(strings.Repeat("0", 4))
+			sb.WriteString(string(rune('a'+(i/26)%26)) + string(rune('a'+i%26)) + string(rune('0'+(i/676)%10)))
+			sb.WriteString(`"}}`)
+		}
+		sb.WriteString(`]}]}`)
+		calls := 0
+		_, changed, err := RewriteVirtualFileURIs([]byte(sb.String()), func(id string) (FileResolution, error) {
+			calls++
+			return FileResolution{URI: "gs://bucket/" + id, MIMEType: "audio/mpeg"}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "too many unique virtual file references") {
+			t.Fatalf("expected unique lookup cap error, got err=%v changed=%v calls=%d", err, changed, calls)
+		}
+		if calls != MaxUniqueVirtualFileLookups {
+			t.Fatalf("expected resolver stopped at %d calls, got %d", MaxUniqueVirtualFileLookups, calls)
+		}
+	})
+
+	t.Run("resolver error propagates and returns raw unchanged", func(t *testing.T) {
+		raw := []byte(`{"fileData":{"fileUri":"files/gmux_fail"}}`)
+		wantErr := errors.New("sqlite busy")
+		out, changed, err := RewriteVirtualFileURIs(raw, func(id string) (FileResolution, error) {
+			return FileResolution{}, wantErr
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("got err %v, want %v", err, wantErr)
+		}
+		if changed || string(out) != string(raw) {
+			t.Fatalf("expected unchanged raw on resolver error, got changed=%v out=%s", changed, out)
+		}
+	})
+
+	malformed := []struct {
+		name string
+		raw  string
+	}{
+		{name: "bare non-json with marker", raw: `files/gmux_abc123`},
+		{name: "truncated object", raw: `{"fileUri":"files/gmux_abc123"`},
+		{name: "truncated array", raw: `[{"fileUri":"files/gmux_abc123"}`},
+		{name: "trailing comma in object", raw: `{"fileUri":"files/gmux_abc123",}`},
+		{name: "trailing comma in array", raw: `[{"fileUri":"files/gmux_abc123"},]`},
+		{name: "missing colon", raw: `{"fileUri" "files/gmux_abc123"}`},
+		{name: "missing comma", raw: `{"fileUri":"files/gmux_abc123" "a":1}`},
+		{name: "unquoted key", raw: `{fileUri:"files/gmux_abc123"}`},
+		{name: "trailing garbage", raw: `{"fileUri":"files/gmux_abc123"} extra`},
+		{name: "mismatched brackets", raw: `{"a":[1,2},"fileUri":"files/gmux_abc123"}`},
+		{name: "invalid primitive literal", raw: `{"a":tru,"fileUri":"files/gmux_abc123"}`},
+		{name: "invalid string escape in uri", raw: `{"fileUri":"files/gmux_abc123\q"}`},
+		{name: "invalid string escape in key", raw: `{"file\qri":"files/gmux_abc123"}`},
+	}
+
+	for _, tc := range malformed {
+		t.Run("malformed_"+tc.name, func(t *testing.T) {
+			raw := []byte(tc.raw)
+			out, changed, err := RewriteVirtualFileURIs(raw, func(id string) (FileResolution, error) {
+				return FileResolution{URI: "gs://bucket/" + id, MIMEType: "audio/mpeg"}, nil
+			})
+			if err == nil {
+				t.Fatalf("expected error for %s, got changed=%v out=%s", tc.name, changed, out)
+			}
+			if changed || !bytes.Equal(out, raw) {
+				t.Fatalf("expected original raw on error, got changed=%v out=%s", changed, out)
+			}
+		})
+	}
+}
+
+func BenchmarkRewriteVirtualFileURIs_1MiB(b *testing.B) {
+	// Build a ~1 MiB multimodal payload with systemInstruction, inlineData base64,
+	// and repeated virtual file references.
+	blob := bytes.Repeat([]byte("A"), 768*1024)
+	b64 := base64.StdEncoding.EncodeToString(blob)
+	raw := []byte(`{"systemInstruction":{"parts":[{"text":"You are a helpful assistant."}]},"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"image/png","data":"` + b64 + `"}},{"fileData":{"fileUri":"https://generativelanguage.googleapis.com/v1beta/files/gmux_bench1"}},{"fileData":{"fileUri":"files/gmux_bench1"}}]}]}`)
+
+	resolve := func(id string) (FileResolution, error) {
+		return FileResolution{
+			URI:      "gs://my-bucket/gemmux-tmp/" + id,
+			MIMEType: "audio/mpeg",
+		}, nil
+	}
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(raw)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, changed, err := RewriteVirtualFileURIs(raw, resolve)
+		if err != nil || !changed || len(out) == 0 {
+			b.Fatalf("unexpected result: changed=%v err=%v", changed, err)
+		}
 	}
 }
 

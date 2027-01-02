@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -318,84 +319,100 @@ type valueSpan struct {
 
 // findTopLevelValueSpan scans a JSON object at depth 1 and returns the exact
 // byte offsets [start, end) of the final value associated with targetKey
-// (matching last-key-wins JSON semantics).
+// (matching last-key-wins JSON semantics) without heap allocations on the
+// unescaped-key fast path.
 func findTopLevelValueSpan(raw []byte, targetKey string) (int, int, bool, error) {
-	spans, err := findTopLevelValueSpans(raw, targetKey)
-	if err != nil || len(spans) == 0 {
+	var lastStart, lastEnd int
+	found := false
+	err := scanTopLevelKey(raw, targetKey, func(valStart, valEnd int) {
+		lastStart = valStart
+		lastEnd = valEnd
+		found = true
+	})
+	if err != nil || !found {
 		return 0, 0, false, err
 	}
-	last := spans[len(spans)-1]
-	return last.start, last.end, true, nil
+	return lastStart, lastEnd, true, nil
 }
 
 // findTopLevelValueSpans scans a JSON object at depth 1 through its closing
 // brace and collects the exact byte offsets [start, end) of every value
 // associated with targetKey in source order.
 func findTopLevelValueSpans(raw []byte, targetKey string) ([]valueSpan, error) {
+	var spans []valueSpan
+	err := scanTopLevelKey(raw, targetKey, func(valStart, valEnd int) {
+		spans = append(spans, valueSpan{start: valStart, end: valEnd})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return spans, nil
+}
+
+func scanTopLevelKey(raw []byte, targetKey string, onMatch func(valStart, valEnd int)) error {
 	i := skipWS(raw, 0)
 	if i >= len(raw) || raw[i] != '{' {
-		return nil, nil
+		return nil
 	}
 	i = skipWS(raw, i+1)
 	if i >= len(raw) {
-		return nil, fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
+		return fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
 	}
 	if raw[i] == '}' {
-		return nil, nil
+		return nil
 	}
 
-	var spans []valueSpan
 	for {
 		if raw[i] != '"' {
-			return nil, fmt.Errorf("vertexnorm: expected key string at offset %d", i)
+			return fmt.Errorf("vertexnorm: expected key string at offset %d", i)
 		}
 
 		keyStart := i
 		keyEnd, err := scanJSONStringEnd(raw, i)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		i = skipWS(raw, keyEnd)
 		if i >= len(raw) || raw[i] != ':' {
-			return nil, fmt.Errorf("vertexnorm: expected ':' at offset %d", i)
+			return fmt.Errorf("vertexnorm: expected ':' at offset %d", i)
 		}
 		i = skipWS(raw, i+1)
 		valStart := i
 		valEnd, err := scanJSONValueEnd(raw, valStart)
 		if err != nil {
-			return nil, err
+			return err
 		}
 
 		// Fast path comparison for unescaped keys.
 		matched := false
 		inner := raw[keyStart+1 : keyEnd-1]
-		if !bytes.ContainsRune(inner, '\\') {
+		if bytes.IndexByte(inner, '\\') < 0 {
 			matched = string(inner) == targetKey
 		} else {
 			var decodedKey string
 			if err := json.Unmarshal(raw[keyStart:keyEnd], &decodedKey); err != nil {
-				return nil, err
+				return err
 			}
 			matched = decodedKey == targetKey
 		}
 
 		if matched {
-			spans = append(spans, valueSpan{start: valStart, end: valEnd})
+			onMatch(valStart, valEnd)
 		}
 
 		i = skipWS(raw, valEnd)
 		if i >= len(raw) {
-			return nil, fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
+			return fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
 		}
 		if raw[i] == '}' {
-			return spans, nil
+			return nil
 		}
 		if raw[i] != ',' {
-			return nil, fmt.Errorf("vertexnorm: expected ',' or '}' at offset %d", i)
+			return fmt.Errorf("vertexnorm: expected ',' or '}' at offset %d", i)
 		}
 		i = skipWS(raw, i+1)
 		if i >= len(raw) {
-			return nil, fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
+			return fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
 		}
 	}
 }
@@ -418,14 +435,15 @@ func scanJSONStringEnd(b []byte, i int) (int, error) {
 	}
 	i++
 	for i < len(b) {
-		if b[i] == '\\' {
-			i += 2
-			continue
+		q := bytes.IndexByte(b[i:], '"')
+		if q < 0 {
+			return 0, fmt.Errorf("vertexnorm: unterminated string")
 		}
-		if b[i] == '"' {
-			return i + 1, nil
+		bs := bytes.IndexByte(b[i:i+q], '\\')
+		if bs < 0 {
+			return i + q + 1, nil
 		}
-		i++
+		i += bs + 2
 	}
 	return 0, fmt.Errorf("vertexnorm: unterminated string")
 }
@@ -438,7 +456,8 @@ func scanJSONValueEnd(b []byte, i int) (int, error) {
 	case '"':
 		return scanJSONStringEnd(b, i)
 	case '{', '[':
-		depth := 0
+		var stackBuf [64]byte
+		stack := stackBuf[:0]
 		for i < len(b) {
 			switch b[i] {
 			case '"':
@@ -448,11 +467,16 @@ func scanJSONValueEnd(b []byte, i int) (int, error) {
 				}
 				i = next
 				continue
-			case '{', '[':
-				depth++
+			case '{':
+				stack = append(stack, '}')
+			case '[':
+				stack = append(stack, ']')
 			case '}', ']':
-				depth--
-				if depth == 0 {
+				if len(stack) == 0 || stack[len(stack)-1] != b[i] {
+					return 0, fmt.Errorf("vertexnorm: unexpected %q at offset %d", b[i], i)
+				}
+				stack = stack[:len(stack)-1]
+				if len(stack) == 0 {
 					return i + 1, nil
 				}
 			}
@@ -467,59 +491,221 @@ func scanJSONValueEnd(b []byte, i int) (int, error) {
 				if i == start {
 					return 0, fmt.Errorf("vertexnorm: expected value at offset %d", start)
 				}
+				if !isValidJSONPrimitive(b[start:i]) {
+					return 0, fmt.Errorf("vertexnorm: invalid literal %q at offset %d", b[start:i], start)
+				}
 				return i, nil
 			}
 			i++
+		}
+		if !isValidJSONPrimitive(b[start:i]) {
+			return 0, fmt.Errorf("vertexnorm: invalid literal %q at offset %d", b[start:i], start)
 		}
 		return i, nil
 	}
 }
 
+func isValidJSONPrimitive(lit []byte) bool {
+	if len(lit) == 0 {
+		return false
+	}
+	if bytes.Equal(lit, []byte("true")) || bytes.Equal(lit, []byte("false")) || bytes.Equal(lit, []byte("null")) {
+		return true
+	}
+	// RFC 8259 JSON number: -? (0 | [1-9][0-9]*) (.[0-9]+)? ([eE][+-]?[0-9]+)?
+	i := 0
+	if lit[i] == '-' {
+		i++
+		if i >= len(lit) {
+			return false
+		}
+	}
+	if lit[i] == '0' {
+		i++
+	} else if lit[i] >= '1' && lit[i] <= '9' {
+		i++
+		for i < len(lit) && lit[i] >= '0' && lit[i] <= '9' {
+			i++
+		}
+	} else {
+		return false
+	}
+	if i < len(lit) && lit[i] == '.' {
+		i++
+		if i >= len(lit) || lit[i] < '0' || lit[i] > '9' {
+			return false
+		}
+		for i < len(lit) && lit[i] >= '0' && lit[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(lit) && (lit[i] == 'e' || lit[i] == 'E') {
+		i++
+		if i < len(lit) && (lit[i] == '+' || lit[i] == '-') {
+			i++
+		}
+		if i >= len(lit) || lit[i] < '0' || lit[i] > '9' {
+			return false
+		}
+		for i < len(lit) && lit[i] >= '0' && lit[i] <= '9' {
+			i++
+		}
+	}
+	return i == len(lit)
+}
+
+type byteEdit struct {
+	start       int
+	end         int
+	replacement string
+}
+
+// isValidRoleValue reports whether raw JSON value val represents a non-empty,
+// non-whitespace-only string. Unescaped strings are checked with zero
+// allocations; escaped strings are decoded via json.Unmarshal.
+func isValidRoleValue(val []byte) (bool, error) {
+	if len(val) < 2 || val[0] != '"' || val[len(val)-1] != '"' {
+		return false, nil
+	}
+	inner := val[1 : len(val)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return len(bytes.TrimSpace(inner)) > 0, nil
+	}
+	var decoded string
+	if err := json.Unmarshal(val, &decoded); err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(decoded) != "", nil
+}
+
 // EnsureVertexContentRoles checks Gemini :generateContent JSON payloads and
-// injects `"role": "user"` into any contents[] element that omits "role".
-// Vertex AI rejects contents items without an explicit role, whereas AI Studio allows it.
-// If every contents element already has a role, raw is returned untouched.
+// injects `"role":"user"` into any contents[] object that omits "role" or sets
+// it to an empty/whitespace/non-string value. Vertex AI rejects contents items
+// without an explicit role, whereas AI Studio allows it.
+//
+// Scanning and splicing operate on exact byte spans so no-op calls perform zero
+// heap allocations and mutated payloads preserve top-level key ordering,
+// whitespace, and nested bytes outside the modified contents objects
+// bit-for-bit (protecting Gemini 4 implicit prefix caches).
 func EnsureVertexContentRoles(raw []byte) ([]byte, bool, error) {
-	if !bytes.Contains(raw, []byte(`"contents"`)) {
-		return raw, false, nil
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return raw, false, err
-	}
-	contents, ok := doc["contents"].([]any)
-	if !ok || len(contents) == 0 {
-		return raw, false, nil
-	}
-	changed := false
-	for _, item := range contents {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		role, _ := m["role"].(string)
-		if strings.TrimSpace(role) == "" {
-			m["role"] = "user"
-			changed = true
-		}
-	}
-	if !changed {
-		return raw, false, nil
-	}
-	out, err := json.Marshal(doc)
+	contentsStart, contentsEnd, found, err := findTopLevelValueSpan(raw, "contents")
 	if err != nil {
 		return raw, false, err
 	}
+	if !found || contentsStart >= contentsEnd || raw[contentsStart] != '[' {
+		return raw, false, nil
+	}
+	if raw[contentsEnd-1] != ']' {
+		return raw, false, fmt.Errorf("vertexnorm: malformed contents array")
+	}
+
+	limit := contentsEnd - 1
+	i := skipWS(raw, contentsStart+1)
+	if i == limit {
+		return raw, false, nil
+	}
+
+	var edits []byteEdit
+	for {
+		if i >= limit {
+			return raw, false, fmt.Errorf("vertexnorm: unexpected end of contents array at offset %d", i)
+		}
+		elemStart := i
+		elemEnd, err := scanJSONValueEnd(raw[:limit], elemStart)
+		if err != nil {
+			return raw, false, err
+		}
+
+		if raw[elemStart] == '{' {
+			elem := raw[elemStart:elemEnd]
+			roleStart, roleEnd, roleFound, err := findTopLevelValueSpan(elem, "role")
+			if err != nil {
+				return raw, false, err
+			}
+			if !roleFound {
+				firstNonWS := skipWS(elem, 1)
+				if firstNonWS < len(elem) && elem[firstNonWS] == '}' {
+					edits = append(edits, byteEdit{
+						start:       elemStart + 1,
+						end:         elemStart + 1,
+						replacement: `"role":"user"`,
+					})
+				} else {
+					edits = append(edits, byteEdit{
+						start:       elemStart + 1,
+						end:         elemStart + 1,
+						replacement: `"role":"user",`,
+					})
+				}
+			} else {
+				valid, err := isValidRoleValue(elem[roleStart:roleEnd])
+				if err != nil {
+					return raw, false, err
+				}
+				if !valid {
+					edits = append(edits, byteEdit{
+						start:       elemStart + roleStart,
+						end:         elemStart + roleEnd,
+						replacement: `"user"`,
+					})
+				}
+			}
+		}
+
+		i = skipWS(raw, elemEnd)
+		if i == limit {
+			break
+		}
+		if i > limit || raw[i] != ',' {
+			return raw, false, fmt.Errorf("vertexnorm: expected ',' or ']' in contents array at offset %d", i)
+		}
+		i = skipWS(raw, i+1)
+	}
+
+	if len(edits) == 0 {
+		return raw, false, nil
+	}
+
+	totalDelta := 0
+	for _, ed := range edits {
+		totalDelta += len(ed.replacement) - (ed.end - ed.start)
+	}
+	out := make([]byte, 0, len(raw)+totalDelta)
+	cursor := 0
+	for _, ed := range edits {
+		out = append(out, raw[cursor:ed.start]...)
+		out = append(out, ed.replacement...)
+		cursor = ed.end
+	}
+	out = append(out, raw[cursor:]...)
 	return out, true, nil
 }
 
 // VirtualFileMarker is the fast-path substring marker for GemMux managed virtual files.
 var VirtualFileMarker = []byte("files/gmux_")
 
-// HasVirtualFileURI returns true if raw contains any GemMux virtual file reference.
-// Runs in < 2 microseconds with zero allocations.
+var (
+	virtualFileEscapedSlash = []byte(`files\/gmux_`)
+	virtualFileGmuxSub      = []byte("gmux_")
+	virtualFileUnicodeEsc   = []byte(`\u00`)
+)
+
+// MaxUniqueVirtualFileLookups caps the number of distinct virtual file IDs
+// resolved within a single RewriteVirtualFileURIs call to prevent DB lookup
+// amplification DoS.
+const MaxUniqueVirtualFileLookups = 128
+
+// HasVirtualFileURI returns true if raw contains any GemMux virtual file reference
+// (including JSON-escaped slash or unicode-escaped forms such as `files\/gmux_`
+// or `\u0066iles/gmux_`). Runs in < 2 microseconds with zero allocations.
 func HasVirtualFileURI(raw []byte) bool {
-	return bytes.Contains(raw, VirtualFileMarker)
+	if bytes.Contains(raw, VirtualFileMarker) || bytes.Contains(raw, virtualFileEscapedSlash) {
+		return true
+	}
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return false
+	}
+	return bytes.Contains(raw, virtualFileGmuxSub) || bytes.Contains(raw, virtualFileUnicodeEsc)
 }
 
 // FileResolution represents a resolved upstream URI and its mandatory MIME type.
@@ -531,26 +717,399 @@ type FileResolution struct {
 // RewriteVirtualFileURIs replaces GemMux virtual file URIs (`files/gmux_<id>` or
 // `https://.../files/gmux_<id>`) with resolved upstream URIs (`gs://...` or AI Studio
 // `files/...`) and automatically backfills Vertex-required mimeType / mime_type fields.
+//
+// It operates via byte-span JSON splicing so untouched keys, whitespace, and unicode
+// escapes remain bit-for-bit identical (preserving Gemini 4 implicit prefix caches),
+// and memoizes resolver results per call so duplicate virtual file IDs in one payload
+// invoke resolve at most once.
 func RewriteVirtualFileURIs(raw []byte, resolve func(gmuxID string) (FileResolution, error)) ([]byte, bool, error) {
 	if !HasVirtualFileURI(raw) {
 		return raw, false, nil
 	}
-	var doc any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return raw, false, err
+
+	start := skipWS(raw, 0)
+	if start >= len(raw) {
+		return raw, false, fmt.Errorf("vertexnorm: unexpected EOF in JSON")
 	}
-	changed := false
-	if err := walkRewriteFiles(doc, resolve, &changed); err != nil {
-		return raw, false, err
+
+	rw := &virtualFileRewriter{
+		raw:     raw,
+		resolve: resolve,
 	}
-	if !changed {
-		return raw, false, nil
-	}
-	out, err := json.Marshal(doc)
+
+	end, err := rw.scanValue(start)
 	if err != nil {
 		return raw, false, err
 	}
+	if tail := skipWS(raw, end); tail != len(raw) {
+		return raw, false, fmt.Errorf("vertexnorm: unexpected trailing token at offset %d", tail)
+	}
+	if len(rw.edits) == 0 {
+		return raw, false, nil
+	}
+
+	slices.SortStableFunc(rw.edits, func(a, b byteSpanEdit) int {
+		if a.start < b.start {
+			return -1
+		}
+		if a.start > b.start {
+			return 1
+		}
+		if a.end < b.end {
+			return -1
+		}
+		if a.end > b.end {
+			return 1
+		}
+		return 0
+	})
+
+	totalDelta := 0
+	for _, ed := range rw.edits {
+		totalDelta += len(ed.replacement) - (ed.end - ed.start)
+	}
+	out := make([]byte, 0, len(raw)+totalDelta)
+	cursor := 0
+	for _, ed := range rw.edits {
+		out = append(out, raw[cursor:ed.start]...)
+		out = append(out, ed.replacement...)
+		cursor = ed.end
+	}
+	out = append(out, raw[cursor:]...)
 	return out, true, nil
+}
+
+type byteSpanEdit struct {
+	start       int
+	end         int
+	replacement []byte
+}
+
+type virtualFileRewriter struct {
+	raw     []byte
+	resolve func(string) (FileResolution, error)
+	cache   map[string]FileResolution
+	edits   []byteSpanEdit
+}
+
+func (rw *virtualFileRewriter) resolveCached(gmuxID string) (FileResolution, error) {
+	if rw.cache != nil {
+		if res, ok := rw.cache[gmuxID]; ok {
+			return res, nil
+		}
+		if len(rw.cache) >= MaxUniqueVirtualFileLookups {
+			return FileResolution{}, fmt.Errorf("vertexnorm: too many unique virtual file references (limit %d)", MaxUniqueVirtualFileLookups)
+		}
+	}
+	if rw.resolve == nil {
+		return FileResolution{}, fmt.Errorf("vertexnorm: nil virtual file resolver")
+	}
+	res, err := rw.resolve(gmuxID)
+	if err != nil {
+		return FileResolution{}, err
+	}
+	if rw.cache == nil {
+		rw.cache = make(map[string]FileResolution, 4)
+	}
+	rw.cache[gmuxID] = res
+	return res, nil
+}
+
+func (rw *virtualFileRewriter) scanValue(i int) (int, error) {
+	if i >= len(rw.raw) {
+		return 0, fmt.Errorf("vertexnorm: unexpected EOF in JSON value")
+	}
+	end, err := scanJSONValueEnd(rw.raw, i)
+	if err != nil {
+		return 0, err
+	}
+	if !HasVirtualFileURI(rw.raw[i:end]) {
+		return end, nil
+	}
+	switch rw.raw[i] {
+	case '{':
+		if err := rw.scanObject(i, end); err != nil {
+			return 0, err
+		}
+	case '[':
+		if err := rw.scanArray(i, end); err != nil {
+			return 0, err
+		}
+	}
+	return end, nil
+}
+
+func (rw *virtualFileRewriter) scanArray(arrStart, arrEnd int) error {
+	i := skipWS(rw.raw, arrStart+1)
+	if i >= arrEnd {
+		return fmt.Errorf("vertexnorm: unexpected EOF in JSON array")
+	}
+	if rw.raw[i] == ']' {
+		return nil
+	}
+	for {
+		valEnd, err := rw.scanValue(i)
+		if err != nil {
+			return err
+		}
+		i = skipWS(rw.raw, valEnd)
+		if i >= arrEnd {
+			return fmt.Errorf("vertexnorm: unexpected EOF in JSON array")
+		}
+		if rw.raw[i] == ']' {
+			return nil
+		}
+		if rw.raw[i] != ',' {
+			return fmt.Errorf("vertexnorm: expected ',' or ']' at offset %d", i)
+		}
+		i = skipWS(rw.raw, i+1)
+		if i >= arrEnd {
+			return fmt.Errorf("vertexnorm: unexpected EOF in JSON array")
+		}
+		if rw.raw[i] == ']' {
+			return fmt.Errorf("vertexnorm: trailing comma in JSON array at offset %d", i)
+		}
+	}
+}
+
+func (rw *virtualFileRewriter) scanObject(objStart, objEnd int) error {
+	i := skipWS(rw.raw, objStart+1)
+	if i >= objEnd {
+		return fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
+	}
+	if rw.raw[i] == '}' {
+		return nil
+	}
+
+	var (
+		hasCamelMIME  bool
+		camelMIMESpan valueSpan
+		hasSnakeMIME  bool
+		snakeMIMESpan valueSpan
+		needCamelMIME string
+		needSnakeMIME string
+		lastValEnd    int
+	)
+
+	for {
+		if rw.raw[i] != '"' {
+			return fmt.Errorf("vertexnorm: expected key string at offset %d", i)
+		}
+		keyStart := i
+		keyEnd, err := scanJSONStringEnd(rw.raw, i)
+		if err != nil {
+			return err
+		}
+
+		i = skipWS(rw.raw, keyEnd)
+		if i >= objEnd || rw.raw[i] != ':' {
+			return fmt.Errorf("vertexnorm: expected ':' at offset %d", i)
+		}
+		i = skipWS(rw.raw, i+1)
+		valStart := i
+		valEnd, err := scanJSONValueEnd(rw.raw, valStart)
+		if err != nil {
+			return err
+		}
+		lastValEnd = valEnd
+
+		keyName, err := matchRewriteObjectKey(rw.raw, keyStart, keyEnd)
+		if err != nil {
+			return err
+		}
+
+		switch keyName {
+		case "fileUri", "file_uri", "uri":
+			if rw.raw[valStart] == '"' && (bytes.Contains(rw.raw[valStart:valEnd], VirtualFileMarker) || bytes.IndexByte(rw.raw[valStart:valEnd], '\\') >= 0) {
+				var strVal string
+				if err := json.Unmarshal(rw.raw[valStart:valEnd], &strVal); err != nil {
+					return err
+				}
+				if gmuxID, found := extractGmuxID(strVal); found {
+					res, err := rw.resolveCached(gmuxID)
+					if err != nil {
+						return err
+					}
+					encodedURI, err := json.Marshal(res.URI)
+					if err != nil {
+						return err
+					}
+					rw.edits = append(rw.edits, byteSpanEdit{
+						start:       valStart,
+						end:         valEnd,
+						replacement: encodedURI,
+					})
+					if res.MIMEType != "" {
+						if keyName == "fileUri" {
+							needCamelMIME = res.MIMEType
+						} else {
+							needSnakeMIME = res.MIMEType
+						}
+					}
+				}
+			}
+		case "mimeType":
+			hasCamelMIME = true
+			camelMIMESpan = valueSpan{start: valStart, end: valEnd}
+		case "mime_type":
+			hasSnakeMIME = true
+			snakeMIMESpan = valueSpan{start: valStart, end: valEnd}
+		}
+
+		if (rw.raw[valStart] == '{' || rw.raw[valStart] == '[') && HasVirtualFileURI(rw.raw[valStart:valEnd]) && !isPrunedRewriteSubtreeKey(rw.raw, keyStart, keyEnd) {
+			if rw.raw[valStart] == '{' {
+				if err := rw.scanObject(valStart, valEnd); err != nil {
+					return err
+				}
+			} else {
+				if err := rw.scanArray(valStart, valEnd); err != nil {
+					return err
+				}
+			}
+		}
+
+		i = skipWS(rw.raw, valEnd)
+		if i >= objEnd {
+			return fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
+		}
+		if rw.raw[i] == '}' {
+			break
+		}
+		if rw.raw[i] != ',' {
+			return fmt.Errorf("vertexnorm: expected ',' or '}' at offset %d", i)
+		}
+		i = skipWS(rw.raw, i+1)
+		if i >= objEnd {
+			return fmt.Errorf("vertexnorm: unexpected EOF in JSON object")
+		}
+	}
+
+	if needCamelMIME != "" {
+		if err := rw.applyMIMEBackfill("mimeType", needCamelMIME, hasCamelMIME, camelMIMESpan, lastValEnd); err != nil {
+			return err
+		}
+	}
+	if needSnakeMIME != "" {
+		if err := rw.applyMIMEBackfill("mime_type", needSnakeMIME, hasSnakeMIME, snakeMIMESpan, lastValEnd); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (rw *virtualFileRewriter) applyMIMEBackfill(fieldName, mimeType string, exists bool, span valueSpan, insertAt int) error {
+	if exists {
+		// Enforce authoritative server-verified MIME type to prevent client MIME spoofing.
+		// Keep untouched bytes bit-for-bit when the client already supplied the matching MIME type.
+		if rw.raw[span.start] == '"' {
+			var cur string
+			if err := json.Unmarshal(rw.raw[span.start:span.end], &cur); err != nil {
+				return err
+			}
+			if strings.EqualFold(strings.TrimSpace(cur), strings.TrimSpace(mimeType)) {
+				return nil
+			}
+		}
+		encodedMIME, err := json.Marshal(mimeType)
+		if err != nil {
+			return err
+		}
+		// Drop any edits strictly contained within the replaced non-string value span.
+		rw.dropEditsWithin(span.start, span.end)
+		rw.edits = append(rw.edits, byteSpanEdit{
+			start:       span.start,
+			end:         span.end,
+			replacement: encodedMIME,
+		})
+		return nil
+	}
+
+	encodedMIME, err := json.Marshal(mimeType)
+	if err != nil {
+		return err
+	}
+	insertion := make([]byte, 0, len(fieldName)+4+len(encodedMIME))
+	insertion = append(insertion, ',', '"')
+	insertion = append(insertion, fieldName...)
+	insertion = append(insertion, '"', ':')
+	insertion = append(insertion, encodedMIME...)
+	rw.edits = append(rw.edits, byteSpanEdit{
+		start:       insertAt,
+		end:         insertAt,
+		replacement: insertion,
+	})
+	return nil
+}
+
+func (rw *virtualFileRewriter) dropEditsWithin(start, end int) {
+	n := 0
+	for _, ed := range rw.edits {
+		if ed.start >= start && ed.end <= end {
+			continue
+		}
+		rw.edits[n] = ed
+		n++
+	}
+	rw.edits = rw.edits[:n]
+}
+
+// isPrunedRewriteSubtreeKey reports whether a JSON object key names a tool,
+// schema, or function-call subtree where virtual file URIs must never be
+// rewritten (preventing internal GCS bucket URI disclosure via schema/tool echo).
+func isPrunedRewriteSubtreeKey(raw []byte, keyStart, keyEnd int) bool {
+	inner := raw[keyStart+1 : keyEnd-1]
+	var key string
+	if bytes.IndexByte(inner, '\\') < 0 {
+		key = string(inner)
+	} else {
+		if err := json.Unmarshal(raw[keyStart:keyEnd], &key); err != nil {
+			return false
+		}
+	}
+	switch key {
+	case "tools", "tool_declarations", "toolConfig", "tool_config",
+		"functionDeclarations", "function_declarations",
+		"functionCall", "function_call",
+		"responseSchema", "response_schema",
+		"responseJsonSchema", "response_json_schema",
+		"parameters", "parametersJsonSchema", "parameters_json_schema":
+		return true
+	default:
+		return false
+	}
+}
+
+// matchRewriteObjectKey returns one of the five keys relevant to virtual file
+// rewriting ("fileUri", "file_uri", "uri", "mimeType", "mime_type"), or "" for
+// any other key. Escaped keys are decoded via json.Unmarshal.
+func matchRewriteObjectKey(raw []byte, keyStart, keyEnd int) (string, error) {
+	inner := raw[keyStart+1 : keyEnd-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		switch string(inner) {
+		case "fileUri":
+			return "fileUri", nil
+		case "file_uri":
+			return "file_uri", nil
+		case "uri":
+			return "uri", nil
+		case "mimeType":
+			return "mimeType", nil
+		case "mime_type":
+			return "mime_type", nil
+		default:
+			return "", nil
+		}
+	}
+	var decoded string
+	if err := json.Unmarshal(raw[keyStart:keyEnd], &decoded); err != nil {
+		return "", err
+	}
+	switch decoded {
+	case "fileUri", "file_uri", "uri", "mimeType", "mime_type":
+		return decoded, nil
+	default:
+		return "", nil
+	}
 }
 
 func extractGmuxID(s string) (string, bool) {
@@ -570,52 +1129,6 @@ func extractGmuxID(s string) (string, bool) {
 		return "", false
 	}
 	return tail, true
-}
-
-func walkRewriteFiles(node any, resolve func(string) (FileResolution, error), changed *bool) error {
-	switch v := node.(type) {
-	case map[string]any:
-		// Check known Gemini & Interactions URI keys.
-		for _, uriKey := range []string{"fileUri", "file_uri", "uri"} {
-			if rawVal, ok := v[uriKey]; ok {
-				if strVal, ok := rawVal.(string); ok {
-					if gmuxID, found := extractGmuxID(strVal); found {
-						res, err := resolve(gmuxID)
-						if err != nil {
-							return err
-						}
-						v[uriKey] = res.URI
-						*changed = true
-						// Backfill mandatory mimeType / mime_type for Vertex AI gs:// URIs.
-						if res.MIMEType != "" {
-							switch uriKey {
-							case "fileUri":
-								if cur, _ := v["mimeType"].(string); strings.TrimSpace(cur) == "" {
-									v["mimeType"] = res.MIMEType
-								}
-							default:
-								if cur, _ := v["mime_type"].(string); strings.TrimSpace(cur) == "" {
-									v["mime_type"] = res.MIMEType
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-		for _, child := range v {
-			if err := walkRewriteFiles(child, resolve, changed); err != nil {
-				return err
-			}
-		}
-	case []any:
-		for _, elem := range v {
-			if err := walkRewriteFiles(elem, resolve, changed); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 // Protocol identifies a client-facing API protocol family.

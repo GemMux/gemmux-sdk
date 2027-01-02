@@ -45,13 +45,41 @@ type FrameTelemetry struct {
 func DetectMode(path string) (Mode, bool) {
 	p := strings.ToLower(path)
 	switch {
-	case strings.HasPrefix(p, "/v1beta/interactions/live") || strings.HasPrefix(p, "/v1/interactions/live"):
+	case hasPathSegmentPrefix(p, "/v1beta/interactions/live") || hasPathSegmentPrefix(p, "/v1/interactions/live"):
 		return ModeLiveInteractions, true
-	case strings.Contains(p, "bidigeneratecontent"):
+	case isBidiLegacyPath(p):
 		return ModeBidiLegacy, true
 	default:
 		return "", false
 	}
+}
+
+func hasPathSegmentPrefix(p, prefix string) bool {
+	if !strings.HasPrefix(p, prefix) {
+		return false
+	}
+	return len(p) == len(prefix) || p[len(prefix)] == '/'
+}
+
+func isBidiLegacyPath(p string) bool {
+	if !strings.HasPrefix(p, "/ws/") {
+		return false
+	}
+	rest := strings.TrimRight(p[len("/ws/"):], "/")
+	for _, suffix := range []string{
+		".bidigeneratecontent",
+		"/bidigeneratecontent",
+		".bidigeneratecontentconstrained",
+		"/bidigeneratecontentconstrained",
+	} {
+		if strings.HasSuffix(rest, suffix) {
+			service := rest[:len(rest)-len(suffix)]
+			if strings.Trim(service, "./") != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ExtractFirstFrameModel reads the requested model name from the initial WebSocket setup frame.
@@ -280,14 +308,20 @@ func (u serverFrameUsage) hasTokens() bool {
 func TapServerFrame(frame []byte) FrameTelemetry {
 	var t FrameTelemetry
 	trimmed := bytes.TrimSpace(frame)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	if len(trimmed) == 0 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 		return t
 	}
-	// Quick skip for pure audio output frames lacking usage/status metadata.
-	if !bytes.Contains(trimmed, []byte("usage")) &&
-		!bytes.Contains(trimmed, []byte("interaction")) &&
-		!bytes.Contains(trimmed, []byte("status")) &&
-		!bytes.Contains(trimmed, []byte("session_duration_seconds")) {
+	// Quick skip for pure media delta frames lacking usage/status/interaction metadata.
+	if !bytes.Contains(trimmed, []byte(`"usage"`)) &&
+		!bytes.Contains(trimmed, []byte(`"usageMetadata"`)) &&
+		!bytes.Contains(trimmed, []byte(`"status"`)) &&
+		!bytes.Contains(trimmed, []byte(`"session_duration_seconds"`)) &&
+		!bytes.Contains(trimmed, []byte(`"interaction"`)) {
+		if bytes.Contains(trimmed, []byte(`"interaction_id"`)) {
+			if id, ok := vertexnorm.ExtractTopLevelStringField(trimmed, "interaction_id"); ok {
+				t.InteractionID = id
+			}
+		}
 		return t
 	}
 
@@ -396,8 +430,8 @@ func isLikelyBase64Silence(frame []byte) bool {
 // BuildCompleteFrame builds the graceful stop event for Live Interactions cutoff.
 func BuildCompleteFrame(interactionID string) []byte {
 	payload := map[string]any{"type": "interaction.complete"}
-	if interactionID != "" {
-		payload["interaction_id"] = interactionID
+	if id := strings.TrimSpace(interactionID); id != "" {
+		payload["interaction_id"] = id
 	}
 	b, _ := json.Marshal(payload)
 	return b
